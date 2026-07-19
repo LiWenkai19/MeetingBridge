@@ -1,0 +1,435 @@
+"""
+mb_core.pipeline — MeetingBridge 顶层 Pipeline 编排
+=====================================================
+
+架构 §3.1 line 122-158 数据流:
+```
+raw_text → UploadAdapter.fetch() → RawTranscript
+        → Chunker (L1 + L2 / fallback)
+        → Pass1 (LLM 分段) → Pass1Result
+        → Chunk 组装 (Pass1ChunkDraft → Chunk 完整)
+        → Pass2 (LLM 决策+承诺, 每 L2 chunk 一次) → Pass2Result
+        → Pass4 (LLM 全局摘要, 单次) → Pass4Result
+        → PipelineOutput (MeetingExtraction + raw + chunks)
+```
+
+## W1 落地范围 (Task 18)
+
+**关键节点**: 首次串起完整数据流。W1 不写 DB (Storage → W2 落地);
+只返回 PipelineOutput 供 UI/评测/Storage 消费。
+
+**关键决策** (双 agent review 收敛):
+- 独白检测: `len(set(u.speaker.display_name for u in raw.utterances)) == 1`
+  → 用 `fallback_hard_split` 代 to_l2_chunks
+- Pass1 confidence < 0.6: 走启发式兜底 `to_l2_chunks` 覆盖 Pass1 分段 (架构 §4.3 line 281-283)
+- Pass1 失败 (LLM 异常) / Pass1 组装后 l2_chunks 全空: 走启发式兜底, 不 crash
+- Pass4 失败: 返回 placeholder Pass4Result (meeting_summary >= 300 char 满足 schema)
+- pipeline_meta.total_cost_usd / total_latency_s: W1 硬编码 0.0 (LLM 记账走 structlog trace,
+  Pipeline 层不聚合 —— 阶段二从 structlog capture 或加 cost accumulator)
+
+## 返回契约: PipelineOutput
+
+`run_pipeline` 返回 `PipelineOutput`, 而非仅 `MeetingExtraction`。原因:
+- **Storage 层 (Task 21+)** 需要落 utterances (SQLite `utterances` 表) 和 chunks (Chroma) —
+  必须从 Pipeline 拿到 raw + l1_chunks + l2_chunks, 不能仅靠 MeetingExtraction 的 LLM 输出
+- MeetingExtraction 保留纯 LLM 分析结果语义 (架构 §5.3 line 569-575), 不塞原始数据
+- PipelineOutput 是**Pipeline 层的输出包装**, 便于 W2 Storage / W3 Streamlit / W4 评测统一消费
+
+## 使用
+
+```python
+from mb_core.pipeline import run_pipeline
+from mb_shared.config import get_settings
+from mb_llm.client import LLMClient
+
+llm = LLMClient(get_settings())
+output = await run_pipeline(raw_text=srt_content, llm=llm)
+# output: PipelineOutput
+# output.extraction: MeetingExtraction (纯 LLM 输出)
+# output.raw: RawTranscript (adapter 归一化)
+# output.l1_chunks / output.l2_chunks: list[Chunk] (chunker 输出, Storage 消费)
+```
+
+**测试用 FakeLLM**:
+```python
+from mb_llm.testing import FakeLLM
+fake = FakeLLM(structured_responses=[pass1_fixture, pass2_c1, pass2_c2, pass4_fixture])
+output = await run_pipeline(raw_text=..., llm=fake)
+```
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+
+from mb_core import __version__ as _MB_CORE_VERSION
+from mb_core.chunker import fallback_hard_split, to_l1_chunks, to_l2_chunks
+from mb_core.ingest.base import IngestionAdapter, IngestionRejectedError  # noqa: F401
+from mb_core.ingest.upload import UploadAdapter
+from mb_core.passes.pass1_segment import run_pass1
+from mb_core.passes.pass2_extract import run_pass2
+from mb_core.passes.pass4_summary import run_pass4
+from mb_core.schemas import (
+    Chunk,
+    MeetingExtraction,
+    Pass1Result,
+    Pass2Result,
+    Pass4Result,
+    PipelineMeta,
+    RawTranscript,
+)
+from mb_shared.embedding import estimate_tokens
+from mb_shared.ids import make_chunk_id_l2
+
+
+_log = logging.getLogger(__name__)
+
+
+# Pass1 confidence 阈值: 低于此值走启发式兜底 (架构 §4.3 line 281-283)
+_PASS1_CONFIDENCE_THRESHOLD = 0.6
+
+# raw 长度上限 (与 pass1/pass4 一致, 阶段二加分段并行)
+_PIPELINE_RAW_CHAR_LIMIT = 40_000
+
+
+@dataclass(frozen=True)
+class PipelineOutput:
+    """`run_pipeline` 的完整返回值 (W1 关键 contract, Task 18 review 收敛)。
+
+    - `extraction`: MeetingExtraction (纯 LLM 分析结果, 架构 §5.3 line 569-575)
+    - `raw`: RawTranscript (adapter 归一化后的完整转写, Storage 落 utterances 表用)
+    - `l1_chunks`: 每 utterance 一个 L1 chunk (chunker Task 13 输出)
+    - `l2_chunks`: L2 语义段 chunks (Pass1 组装 / to_l2_chunks / fallback_hard_split 之一)
+    """
+
+    extraction: MeetingExtraction
+    raw: RawTranscript
+    l1_chunks: list[Chunk]
+    l2_chunks: list[Chunk]
+
+
+# Pass4 兜底 placeholder meeting_summary (**必须 >= 300 char 满足 Pass4Result.meeting_summary
+# min_length=300 schema 约束**, 否则兜底本身抛 ValidationError, Pipeline crash)。
+# 双 agent review critical fix: 60 char placeholder 曾违反 schema, 加长到 400+ char。
+_PASS4_PLACEHOLDER_SUMMARY = (
+    "会议摘要生成失败 (Pass4 LLM 调用异常, 详见 structlog JSONL 日志)。\n"
+    "\n"
+    "此为 W1 占位 (placeholder) 摘要, 保证 Pipeline 返回结构合法 (Pass4Result.meeting_summary "
+    "schema 硬约束 300-2500 字), 不代表实际会议内容。若您看到此摘要, 说明:\n"
+    "\n"
+    "- Pass4 LLM 调用抛出异常 (常见: API key 无效 / 网络错误 / rate limit / provider 500);\n"
+    "- Pipeline 层为避免整体崩溃, 返回本占位 Pass4Result 继续下游流程;\n"
+    "- 请检查 LLM 调用与 API key 配置; 或查看 structlog JSONL "
+    "({data_root}/logs/{env}/{date}.jsonl) 定位失败根因;\n"
+    "- 修复后重新运行 Pipeline 即可获得真实摘要 (Pipeline 幂等, blake3(canonical) meeting_id "
+    "保证同一转写不重复入库)。\n"
+)
+
+
+async def run_pipeline(
+    raw_text: str,
+    llm: Any,
+    *,
+    adapter: IngestionAdapter | None = None,
+    model: str | None = None,
+) -> PipelineOutput:
+    """架构 §3.1 数据流的顶层 Pipeline。
+
+    **W1 步骤**:
+    1. `adapter.fetch()` (default UploadAdapter) → RawTranscript
+    2. `to_l1_chunks(raw.utterances, mid)` → L1 chunks (精准溯源)
+    3. **L2 分段决策**:
+       - 独白 (unique speaker == 1) → `fallback_hard_split` (架构 §4.2 line 251)
+       - 正常 → Pass1 LLM (架构 §4.3 line 262); Pass1 失败/低置信/组装后空 → `to_l2_chunks` 兜底
+    4. Pass1ChunkDraft → 完整 Chunk 组装 (从 raw.utterances 反查 text/speakers/时间戳)
+    5. `run_pass2(chunk, raw, llm)` 遍历 L2 chunks → 合并 decisions + commitments (Draft)
+    6. `run_pass4(raw, llm)` 单次全局摘要; 失败返 placeholder (满足 schema >= 300 char)
+    7. 组装 PipelineOutput (extraction + raw + l1/l2 chunks) 返回
+
+    **W1 不写 DB**: Storage 层 Task 21+ 落地; run_pipeline 只返内存对象。
+
+    **参数**:
+    - `raw_text`: 上传/粘贴的转写文本 (srt/txt/json 自动嗅探)
+    - `llm`: LLMClient 或 FakeLLM (duck typing structured 签名)
+    - `adapter`: 自定义 IngestionAdapter (default None → UploadAdapter);
+      测试/评测可传 MockAdapter (需自行读文件传 raw_text 匹配 mock 内容, 或用
+      adapter.fetch() 直连绕过 run_pipeline)
+    - `model`: 覆盖 LLM model_id (None 时用 settings.deepseek_model)
+
+    **错误**:
+    - `IngestionRejectedError`: adapter 无法解析 raw_text (透传)
+    - `ValueError`: raw > 40k char (W1 上限, 阶段二分段并行)
+    - Pass1/2/4 单点 LLM 失败: log.warning 后走启发式兜底 / placeholder, Pipeline 不 crash
+    - **Pipeline 不 crash 契约**: 除 Ingest 拒收和 raw 超上限外, 尽量返回可用的 PipelineOutput
+    """
+    pipeline_start_ns = time.perf_counter_ns()
+
+    # ─── Step 1: Ingest ─────────────────────────────────────────
+    if adapter is None:
+        adapter = UploadAdapter(raw_text=raw_text)
+    raw: RawTranscript = adapter.fetch()  # 可能抛 IngestionRejectedError
+
+    total_char = sum(len(u.text) for u in raw.utterances)
+    if total_char > _PIPELINE_RAW_CHAR_LIMIT:
+        raise ValueError(
+            f"run_pipeline W1 不支持 total_char={total_char} > "
+            f"{_PIPELINE_RAW_CHAR_LIMIT} (阶段二 map-reduce)"
+        )
+
+    _log.info(
+        "pipeline.start meeting_id=%s total_char=%d n_utterances=%d",
+        raw.meeting_id, total_char, len(raw.utterances),
+    )
+
+    # ─── Step 2: L1 Chunker ─────────────────────────────────────
+    l1_chunks = to_l1_chunks(raw.utterances, raw.meeting_id)
+    _log.info(
+        "pipeline.l1_chunks meeting_id=%s count=%d",
+        raw.meeting_id, len(l1_chunks),
+    )
+
+    # ─── Step 3: L2 分段决策 (独白 / Pass1 / 启发式兜底) ────────────
+    unique_speakers = {u.speaker.display_name for u in raw.utterances}
+    pass1_result: Pass1Result | None = None
+    l2_chunks: list[Chunk] = []
+
+    if len(unique_speakers) == 1:
+        # 独白场景 (含全 unknown speaker fallback 场景): 走 fallback_hard_split, 不调 Pass1
+        sole_speaker = next(iter(unique_speakers))
+        _log.info(
+            "pipeline.monologue meeting_id=%s sole_speaker=%r "
+            "(source_lacks_speaker=%s), using fallback_hard_split",
+            raw.meeting_id, sole_speaker, sole_speaker == "unknown",
+        )
+        l2_chunks = fallback_hard_split(raw.utterances, raw.meeting_id)
+    else:
+        # 多说话人: Pass1 LLM 分段, 低置信 / 失败 → 启发式兜底
+        try:
+            # 预生成 chunk_id pool (粗估每 5 utterance 一个 L2)
+            estimated_l2_count = max(3, len(raw.utterances) // 5)
+            chunk_id_pool = [
+                make_chunk_id_l2(raw.meeting_id, i)
+                for i in range(1, estimated_l2_count + 1)
+            ]
+            pass1_result = await run_pass1(
+                raw, llm, chunk_id_pool=chunk_id_pool, model=model,
+            )
+            if pass1_result.confidence < _PASS1_CONFIDENCE_THRESHOLD:
+                _log.warning(
+                    "pipeline.pass1_low_confidence meeting_id=%s conf=%.3f < %.2f, "
+                    "falling back to to_l2_chunks heuristic",
+                    raw.meeting_id, pass1_result.confidence, _PASS1_CONFIDENCE_THRESHOLD,
+                )
+                l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
+            else:
+                # 从 Pass1ChunkDraft 组装完整 Chunk
+                l2_chunks = _assemble_l2_chunks_from_pass1(pass1_result, raw)
+                # 若 Pass1 有 chunks 但组装全跳过 (utterance_ids 全无效 / 全部 <2 条 / 全超长),
+                # 降级到 to_l2_chunks 启发式兜底 (避免 pass1.chunks 非空但 l2_chunks 空的悖论)
+                if not l2_chunks and pass1_result.chunks:
+                    _log.warning(
+                        "pipeline.pass1_drafts_all_skipped meeting_id=%s "
+                        "drafts=%d all invalid, falling back to to_l2_chunks",
+                        raw.meeting_id, len(pass1_result.chunks),
+                    )
+                    l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning(
+                "pipeline.pass1_failed meeting_id=%s %s: %s; falling back to heuristic",
+                raw.meeting_id, type(exc).__name__, exc,
+            )
+            l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
+
+    _log.info(
+        "pipeline.l2_chunks meeting_id=%s count=%d", raw.meeting_id, len(l2_chunks),
+    )
+
+    # ─── Step 4: Pass2 chunk-level 遍历 ─────────────────────────
+    pass2_result = await _run_pass2_across_chunks(l2_chunks, raw, llm, model=model)
+
+    # ─── Step 5: Pass4 全局摘要 ─────────────────────────────────
+    pass4_result = await _run_pass4_safe(raw, llm, model=model)
+
+    # ─── Step 6: 组装 Pass1Result (若 Pass1 未成功或独白, 用兜底占位) ─
+    if pass1_result is None:
+        pass1_result = _build_placeholder_pass1(raw)
+
+    # ─── Step 7: 组装 MeetingExtraction + PipelineOutput ─────────
+    latency_s = (time.perf_counter_ns() - pipeline_start_ns) / 1e9
+    model_used = model or "deepseek-chat"  # W1 硬编码, W2 从 settings/llm 拿 (见 docstring)
+    pipeline_meta = PipelineMeta(
+        total_cost_usd=0.0,  # W1 硬编码, W2 从 structlog trace 聚合
+        total_latency_s=round(latency_s, 3),
+        model_used=model_used,
+        pipeline_version=_MB_CORE_VERSION,
+    )
+
+    extraction = MeetingExtraction(
+        meeting_id=raw.meeting_id,
+        pass1=pass1_result,
+        pass2=pass2_result,
+        pass4=pass4_result,
+        pipeline_meta=pipeline_meta,
+    )
+
+    _log.info(
+        "pipeline.done meeting_id=%s latency_s=%.3f l1=%d l2=%d "
+        "decisions=%d commitments=%d monologue=%s",
+        raw.meeting_id, latency_s, len(l1_chunks), len(l2_chunks),
+        len(pass2_result.decisions), len(pass2_result.commitments),
+        len(unique_speakers) == 1,
+    )
+
+    return PipelineOutput(
+        extraction=extraction,
+        raw=raw,
+        l1_chunks=l1_chunks,
+        l2_chunks=l2_chunks,
+    )
+
+
+def _assemble_l2_chunks_from_pass1(
+    pass1: Pass1Result,
+    raw: RawTranscript,
+) -> list[Chunk]:
+    """从 Pass1ChunkDraft 组装完整 Chunk (Task 1c ADR-003 决策 3)。
+
+    - 从 raw.utterances 反查 utterance 明细
+    - 拼 text = "\\n".join(u.text) 与 chunker 一致
+    - speakers 去重保序
+    - start_ms / end_ms 首尾 utterance
+    - token_count = estimate_tokens(text)
+    - chunk_source = "pass1" (LLM 分段结果)
+    - **跳过 draft**: 若 utterance_ids 里的 uid 在 raw 找不到, 或组装后 utterance 数 < 2, 或
+      text 超 5000 char, 跳过 (log.warning)。Pipeline 不 crash, L1 兜底覆盖。
+      若所有 draft 都跳过, 由 run_pipeline 顶层检测 l2_chunks 空 → 走 to_l2_chunks 兜底。
+    """
+    utt_by_id = {u.utterance_id: u for u in raw.utterances}
+    chunks: list[Chunk] = []
+    for draft in pass1.chunks:
+        utts_opt = [utt_by_id.get(uid) for uid in draft.utterance_ids]
+        utts = [u for u in utts_opt if u is not None]
+        if len(utts) < 2:
+            _log.warning(
+                "pipeline.pass1_draft_skipped chunk_id=%s reason=<2 valid utterances",
+                draft.chunk_id,
+            )
+            continue
+        text = "\n".join(u.text for u in utts)
+        if len(text) > 5000:
+            _log.warning(
+                "pipeline.pass1_draft_skipped chunk_id=%s reason=text %d > 5000 char",
+                draft.chunk_id, len(text),
+            )
+            continue
+        try:
+            chunk = Chunk(
+                chunk_id=draft.chunk_id,
+                meeting_id=raw.meeting_id,
+                level="L2",
+                utterance_ids=draft.utterance_ids,
+                text=text,
+                text_span=None,
+                token_count=estimate_tokens(text),
+                speakers=list(dict.fromkeys(u.speaker.display_name for u in utts)),
+                start_ms=utts[0].start_ms,
+                end_ms=utts[-1].end_ms,
+                topic=draft.topic,
+                chunk_source="pass1",
+            )
+        except ValueError as exc:
+            _log.warning(
+                "pipeline.pass1_draft_skipped chunk_id=%s reason=schema %s",
+                draft.chunk_id, exc,
+            )
+            continue
+        chunks.append(chunk)
+    return chunks
+
+
+async def _run_pass2_across_chunks(
+    l2_chunks: list[Chunk],
+    raw: RawTranscript,
+    llm: Any,
+    *,
+    model: str | None,
+) -> Pass2Result:
+    """遍历 L2 chunks 逐个调 Pass2, 合并 decisions + commitments。
+
+    W1 串行 (架构 §4.3 line 267 明说 "每章节串行, prompt caching 复用);
+    阶段二可 `asyncio.gather(*[run_pass2(c, raw, llm) for c in l2_chunks], return_exceptions=True)`
+    4x-10x 提速, 需权衡 rate limit + prompt cache 命中率。
+
+    单 chunk Pass2 失败 (LLM 异常) → log.warning 跳过该 chunk, 不 crash 整个 pipeline。
+
+    **CommitmentDraft → Commitment 组装**: 由 Storage 层 (Task 21+) 消费时做
+    (`Commitment(**draft.model_dump())`), Pipeline 层保留 draft 语义。
+    """
+    all_decisions = []
+    all_drafts = []
+    for chunk in l2_chunks:
+        try:
+            p2 = await run_pass2(chunk, raw, llm, model=model)
+        except Exception as exc:  # noqa: BLE001
+            _log.warning(
+                "pipeline.pass2_chunk_failed chunk_id=%s %s: %s",
+                chunk.chunk_id, type(exc).__name__, exc,
+            )
+            continue
+        all_decisions.extend(p2.decisions)
+        all_drafts.extend(p2.commitments)
+
+    return Pass2Result(decisions=all_decisions, commitments=all_drafts)
+
+
+async def _run_pass4_safe(
+    raw: RawTranscript,
+    llm: Any,
+    *,
+    model: str | None,
+) -> Pass4Result:
+    """Pass4 调用, 失败时返回占位 Pass4Result (schema-valid, meeting_summary >= 300 char)。
+
+    Pass4 是全局摘要, 单点失败不应 crash 整个 pipeline; log.warning 后走占位。
+
+    **critical fix (Task 18 double-agent review)**: placeholder meeting_summary 必须 >= 300 char
+    (Pass4Result.meeting_summary schema `min_length=300`), 否则兜底自己抛 ValidationError,
+    Pipeline crash。见 `_PASS4_PLACEHOLDER_SUMMARY` 常量 (~400+ char)。
+    """
+    try:
+        return await run_pass4(raw, llm, model=model)
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "pipeline.pass4_failed meeting_id=%s %s: %s; using placeholder",
+            raw.meeting_id, type(exc).__name__, exc,
+        )
+        return Pass4Result(
+            meeting_summary=_PASS4_PLACEHOLDER_SUMMARY,
+            tldr=[
+                "Pass4 LLM 调用失败, 已 fallback 占位 Pass4Result (schema-valid).",
+                "详见 structlog JSONL 定位失败根因 (API key / 网络 / rate limit / provider 500).",
+                "修复后重新运行 Pipeline 即可获得真实摘要 (幂等, meeting_id 不变).",
+            ],
+        )
+
+
+def _build_placeholder_pass1(raw: RawTranscript) -> Pass1Result:
+    """构造占位 Pass1Result (独白场景或 Pass1 失败时);
+    schema-valid 但 chunks/participants/agenda 都空。
+    """
+    return Pass1Result(
+        meeting_id=raw.meeting_id,
+        title=raw.meta.title or "(untitled meeting)",
+        meeting_date=raw.meta.started_at,
+        participants=[],
+        agenda=[],
+        chunks=[],
+        language=raw.meta.language,
+        confidence=0.0,  # 占位标记
+    )
+
+
+__all__ = ["PipelineOutput", "run_pipeline"]

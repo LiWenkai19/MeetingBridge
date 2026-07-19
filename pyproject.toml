@@ -1,0 +1,65 @@
+[project]
+name = "meetingbridge"
+version = "0.1.0"
+description = "MeetingBridge: 寄生在飞书/腾讯会议之上的会议增强层 (Demo)"
+readme = "README.md"
+# 上界锁 <3.14 避免 chromadb/onnxruntime 在 Py3.14 上 fallback 源码编译 Rust。
+requires-python = ">=3.11,<3.14"
+
+# 顶层依赖 = 5 个 workspace member + 应用层直接 import 的运行时依赖 (Streamlit UI 层)。
+# Package member 自己的运行时依赖钉版在各 packages/*/pyproject.toml 内。
+dependencies = [
+    "mb-core",
+    "mb-retrieval",
+    "mb-storage",
+    "mb-llm",
+    "mb-shared",
+    "streamlit>=1.40,<2.0",
+]
+
+# ── 命名契约 (Task 0 冻结，防止 Task 5 时两个同学分别猜) ──
+# distribution name (PyPI/uv): kebab-case，形如 `mb-core`
+# import name (Python 包):     snake_case，形如 `mb_core`
+# 两者一一映射通过 packages/*/pyproject.toml 的
+#   [tool.hatch.build.targets.wheel] packages = ["src/mb_<slug>"]
+# 桥接。新增 workspace member 必须同时改 members / sources / dependencies 三处。
+
+# ── virtual workspace root ──
+# 根项目本身不构建 wheel，只做依赖解析容器 (uv 官方 workspace 模式)。
+# 不设该值 uv 会 fallback 到 setuptools 找 `meetingbridge/` 顶层包 -> 失败。
+[tool.uv]
+package = false
+
+# 开发依赖 (uv 官方推荐用 dependency-groups): 只在 `uv sync --group dev` 时装。
+# 不进生产 wheel/lock 的 [dependencies] 区,避免 W7 打包 demo 时误装 dev tools。
+[dependency-groups]
+dev = [
+    "pytest>=8.3,<9.0",
+    "pytest-asyncio>=0.24,<1.0",
+    "ruff>=0.7,<1.0",
+    "mypy>=1.11,<2.0",
+]
+
+[tool.uv.workspace]
+members = [
+    "packages/core",
+    "packages/retrieval",
+    "packages/storage",
+    "packages/llm",
+    "packages/shared",
+]
+
+[tool.uv.sources]
+mb-core = { workspace = true }
+mb-retrieval = { workspace = true }
+mb-storage = { workspace = true }
+mb-llm = { workspace = true }
+mb-shared = { workspace = true }
+
+# pytest 配置 (跨包统一):
+# - asyncio_mode="auto" 让 async def test_* 自动跑, 无需手动加 @pytest.mark.asyncio
+# - testpaths 集中到 tests/ (evals/ 有独立评测 runner, 不进 pytest collection)
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

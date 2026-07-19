@@ -1,0 +1,20 @@
+[project]
+name = "mb-storage"
+version = "0.1.0"
+description = "MeetingBridge storage: SQLite repo, Chroma repo, saga, reconcile"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    # 架构文档 §4.4 line 313 写 chromadb 0.5, 但 0.5 系列已 EOL 19 个月 (最后 patch
+    # 0.5.23 于 2024-12), Py3.13/3.14 wheel 不齐全。ADR-004 记录: 升级到 1.x 系列,
+    # W6 前 storage 层验证 collection API 无 breaking。
+    "chromadb>=1.0,<2.0",
+    "mb-shared",
+    "mb-core",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mb_storage"]

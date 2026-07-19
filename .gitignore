@@ -1,0 +1,62 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# 虚拟环境 / uv
+.venv/
+venv/
+.uv-cache/
+
+# 环境变量 (严禁上库)
+.env
+.env.*
+!.env.example
+
+# 数据 / 缓存 (全部落 D 盘,不在 repo 内;下面几行只挡"意外放进 repo 的兜底")
+# 注: .gitignore 语法用 POSIX 正斜杠;绝对 Windows 路径 (D:\...) 在 .gitignore 里不生效,
+# 防止误 add D 盘数据请依赖 pre-commit hook (未来任务),此处只挡 repo 内相对路径。
+data/
+*.db
+*.sqlite
+*.sqlite3
+chroma_db/
+embedding_cache/
+
+# 日志 (仅挡 logs/ 目录里的 jsonl;不能用 *.jsonl 挡全库,因为 evals/*.jsonl 是 gold 数据要入库)
+logs/*.jsonl
+logs/**/*.jsonl
+
+# IDE
+.idea/
+.vscode/
+*.swp
+
+# Streamlit (secrets 严禁上库)
+.streamlit/secrets.toml
+
+# uv
+.python-version
+
+# OS
+.DS_Store
+Thumbs.db
+
+# 测试 / 覆盖率
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# 模型权重
+*.bin
+*.safetensors
+*.pt
+*.onnx
