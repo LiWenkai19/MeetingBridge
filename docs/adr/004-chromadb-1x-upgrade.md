@@ -48,3 +48,23 @@ architecture.md §4.4 line 313 应从 `chromadb 单 collection` 改为
 - Task 5 pyproject.toml (storage) 已改为 `chromadb>=1.0,<2.0`
 - Task 12 (mb-storage) 落地前跑一次 API spike, 验证清单见上
 - 若 spike 失败,写 ADR-005 回退到 0.5.23 并接受 EOL 风险
+
+## Task 25 spike 验证结论 (2026-07-22)
+
+`chromadb==1.5.9` 在 `tests/storage/test_chromadb_1x_spike.py` 中 7/7 测试通过:
+
+| 验证项 | 结果 | 备注 |
+|--------|------|------|
+| `PersistentClient(path=...)` 持久化 | ✅ | 磁盘生成 .sqlite3 文件, `close()` 后重启可查；1.5.9 close 幂等并释放 shared System/SQLite locks |
+| `collection.add(ids, embeddings, metadatas, documents)` | ✅ | 参数签名与 0.5 兼容 |
+| `collection.query(query_embeddings, where, n_results)` | ✅ | 参数签名与 0.5 兼容, `$and`/`$or`/`$gte`/`$contains` 均正常；**多字段必须显式 `$and`**, 架构 §4.4 同级多 key 示例会报错 |
+| metadata `where` 对 list 值 | ✅ **改进** | 1.x **支持** list 值 + `$contains` 操作符 (架构文档"不支持 list"基于 0.5, 可更新) |
+| 单 collection 模式 (`mb_chunks`) | ✅ | L1/L2 混合写入, `level` metadata 过滤正常 |
+| 重复 ID `add()` 行为 | ⚠️ **注意** | `add()` 重复 ID **静默跳过** (不覆盖); 需 upsert 语义时用 `collection.upsert()` |
+| 空结果 / 超出 n_results / 边界 | ✅ | 全部符合预期 |
+
+**新发现**:
+
+1. 架构 `metadata_schema` 的 `topic_labels_csv` 字段可改用 list 原生类型 + `$contains` 查询, 减少 CSV 解析开销。但与 Qdrant/pgvector 的兼容层仍需 CSV 方案。
+2. 架构 §4.4 line 328 的同级多 key `where={"project_id": pid, "level": "L2", ...}` 在 1.5.9 非法；必须改为 `where={"$and": [{"project_id": pid}, {"level": "L2"}, ...]}`。
+3. `add()` 对重复 ID 静默跳过而非覆盖；正式 `chroma_repo` 必须明确使用 `upsert()` 才能更新已有 chunk。

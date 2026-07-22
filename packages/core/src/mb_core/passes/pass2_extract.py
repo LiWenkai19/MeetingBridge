@@ -120,8 +120,10 @@ async def run_pass2(
     pass2 = Pass2Result(decisions=all_decisions, commitments=all_commitment_drafts)
     ```
 
-    **W1 空壳**: prompt 占位, 真实 few-shot W2 补; 校验器 (utterance_ids 子集)
-    W2 落地 (架构 §4.3 line 278)。
+    **W2 citation validator**: LLM 返回后立即校验每条 Decision/CommitmentDraft 的
+    `utterance_ids` 都是当前 chunk.utterance_ids 的子集，且 entity id 属于当前 meeting。
+    违反时 raise ValueError，由 Pipeline 单 chunk 失败降级路径跳过该 chunk，禁止坏引用进入
+    SQLite/Chroma。
 
     **参数**:
     - `chunk`: L2 Chunk (由 chunker 或 Pass1 组装; chunk_source="pass1"/"heuristic"/etc)
@@ -154,6 +156,25 @@ async def run_pass2(
         pass_name="pass2",
         meeting_id=chunk.meeting_id,
     )
+    allowed_utterance_ids = set(chunk.utterance_ids)
+    expected_prefix = chunk.meeting_id + "#"
+    for entity_kind, entities in (
+        ("decision", result.decisions),
+        ("commitment", result.commitments),
+    ):
+        for entity in entities:
+            if not entity.id.startswith(expected_prefix):
+                raise ValueError(
+                    f"Pass2 {entity_kind} id={entity.id!r} 不属于 "
+                    f"meeting_id={chunk.meeting_id!r}"
+                )
+            cited_ids = set(entity.utterance_ids)
+            invalid_ids = cited_ids - allowed_utterance_ids
+            if invalid_ids:
+                raise ValueError(
+                    f"Pass2 {entity_kind} id={entity.id!r} 引用了 chunk 外 utterance_ids: "
+                    f"{sorted(invalid_ids)}"
+                )
     return result
 
 

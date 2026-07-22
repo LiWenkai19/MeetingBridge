@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-19 (W1 阶段 F · Task 19-20 完成, **W1 全部收官**; 4/4 冒烟测试 3.26s 通过)
+- **最后更新**: 2026-07-22 (W2 Task 26 · mb_storage.chroma_repo 落地, 4 轮审查收敛, 39/39 tests 绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -399,6 +399,299 @@ output: PipelineOutput = await run_pipeline(raw_text, llm)
 - 无 progress_callback (W4 Streamlit UI 加)
 - `model_used` 硬编码 "deepseek-chat" fallback (W2 从 llm/settings 拿)
 
+### 3.14 `mb_storage.schema` (Task 21, W2 阶段第一步)
+
+```python
+from mb_storage.schema import open_database, close_database, DEFAULT_DB_FILENAME
+
+conn = open_database(settings.data_root)   # 首次创建 或 打开已有
+try:
+    # 8 主表 + 4 FTS5 影子表已就绪, PRAGMA WAL/busy_timeout=5000/foreign_keys=ON
+    conn.execute("INSERT INTO projects (id, name) VALUES (?, ?)", ("p1", "demo"))
+    conn.commit()
+finally:
+    close_database(conn)  # PRAGMA wal_checkpoint(TRUNCATE) + close, Windows 长驻必须
+```
+
+- **8 主表** (架构 §4.4 line 297-307): projects / meetings / participants /
+  utterances / decisions / commitments / state_transitions + 虚表 utterances_fts
+- **7 列补齐架构漂移** (ADR-006): decisions.made_by/quote; commitments.
+  supporting_utterance_ids/quote/confidence; state_transitions.confidence.
+  Pydantic Decision/Commitment/StateTransition 的 required 字段现全有列可 map
+- **5 处 CHECK 约束** (值集 100% 对齐 mb_core.schemas Literal): decision_type / current_state /
+  from_state / to_state / trigger. 私有常量 `_COMMITMENT_STATES` 等承载, "改一处改两处"
+- **5 处 FK ON DELETE SET NULL**: parent_decision_id / speaker_id / owner_participant_id /
+  source_utterance_id / evidence_meeting_id (删单个 participant/证据 meeting 不阻塞)
+- **CASCADE 到 meetings**: 删会议连带删 participants/utterances/decisions/commitments
+- **decisions.parent_decision_id 自环 CHECK**: `parent_decision_id IS NULL OR != id`
+- **PRAGMA** (架构 §4.4 line 341): journal_mode=WAL + busy_timeout=5000 + foreign_keys=ON
+- **`open_database(data_root, *, filename, check_same_thread=False)`**:
+  - 前置 SQLite 版本 >= 3.35 (FTS5 IF NOT EXISTS + 事务虚表), 否则 RuntimeError
+  - `check_same_thread=False` 默认: Streamlit rerun 跨线程访问不 raise; 调用方负责
+    threading.Lock 串行写入
+  - `row_factory = sqlite3.Row` 默认 (Repository 层可覆盖)
+  - 首次创建 vs 打开已有 分支 log.info
+- **`initialize_schema(conn)`**: 显式 BEGIN/COMMIT/ROLLBACK 事务包裹 (stdlib sqlite3
+  不为 DDL 隐式 BEGIN, `with conn:` 无事务语义), 任一 DDL 失败整体回滚
+- **`close_database(conn)`**: `PRAGMA wal_checkpoint(TRUNCATE)` 后 close (checkpoint
+  异常静默吞), 避免 Windows 上 -wal 文件残留 (删库/云同步失败)
+
+**W2 已知限制** (演化):
+- **不含** `embedding_cache` 表 (架构 line 339 明确要求独立 `cache.db`, 未来独立 Task)
+- **不含** FTS5 sync triggers (需写入端配合, 下一 Task `sqlite_repo` 补 3 个
+  AFTER INSERT/UPDATE/DELETE trigger 或手动 INSERT INTO utterances_fts)
+- **不含** 索引 (retrieval query pattern 未落地, 早补易漂移, W3 起按 EXPLAIN QUERY PLAN 补)
+- `tokenize='unicode61'` 对 CJK 按 codepoint 切, 单字查询命中过多 (W3 中期评估)
+- `created_at` SQL 侧毫秒精度 vs Pydantic 微秒精度: 存-读后等值比较需 mapper 层截断到毫秒
+
+### 3.15 `mb_storage.mappers` (Task 22, ADR-003 决策 2 落地)
+
+```python
+from mb_storage.mappers import (
+    decision_to_row, row_to_decision,
+    commitment_to_row, row_to_commitment,        # returns CommitmentWithState
+    utterance_to_row, row_to_utterance,
+    state_transition_to_row, row_to_state_transition,  # returns StateTransitionWithId
+)
+
+# Forward: Pydantic → dict (供 sqlite_repo 的 named-param INSERT)
+row = decision_to_row(d, meeting_id=mid)
+conn.execute("INSERT INTO decisions (id, meeting_id, content, ...) VALUES (:id, :meeting_id, :content, ...)", row)
+
+# Reverse: sqlite3.Row 或 dict → Pydantic (无需 dict() 转换)
+row = conn.execute("SELECT c.*, p.display_name AS owner_display_name FROM commitments c "
+                   "LEFT JOIN participants p ON c.owner_participant_id=p.id WHERE c.id=?", (cid,)).fetchone()
+result = row_to_commitment(row)  # CommitmentWithState(commitment=..., current_state=...)
+# 向后兼容 tuple unpack: `c, state = row_to_commitment(row)` 也可
+```
+
+**8 个双向映射函数** (4 forward + 4 reverse) + 4 TypedDict + 2 NamedTuple:
+
+- **`utterance_to_row / row_to_utterance`**: `start_ms↔start_ts`, `end_ms↔end_ts`;
+  caller 提供 `meeting_id / speaker_id / seq`. Lossy: `speaker.confidence/normalized_id`
+  / `text_original` / `lang` / `tags`
+- **`decision_to_row / row_to_decision`**: `statement↔content` (ADR-003 决策 2);
+  JSON: `made_by`, `supporting_utterance_ids`. 空串 `parent_decision_id` → None
+- **`commitment_to_row / row_to_commitment`**: `action↔content`, `deadline↔due_date`;
+  `utterance_ids[0]→source_utterance_id`, 全部 utterance_ids JSON→supporting_utterance_ids;
+  返回 `CommitmentWithState(commitment, current_state)` NamedTuple
+- **`state_transition_to_row / row_to_state_transition`**: id 由 caller 提供
+  (架构漂移: Pydantic 无 id 字段), assert `#tr#` 简单格式; 返回
+  `StateTransitionWithId(transition, id)` NamedTuple
+
+**关键保护 (审查发现的 2 major)**:
+- **owner 双向保护**: forward 时 `owner_participant_id=None` 且 `c.owner != "unknown"`
+  raise ValueError (避免 owner 字符串静默丢失, round-trip 破坏); reverse 时
+  `owner_participant_id!=None` 但 `owner_display_name=None` (JOIN 失败) raise
+- **sqlite3.Row 直接支持**: `_get(row, key, default)` helper 兼容 `sqlite3.Row`
+  (`.get()` 不存在) 和 `dict[str, Any]`; caller 无需 `dict(row)` 转换
+
+**运行时校验**:
+- `commitment_to_row.current_state` 用 `_COMMITMENT_STATES=frozenset(get_args(CommitmentState))`
+  runtime raise (类型系统不 gate Literal, 避免 SQLite CHECK 才 crash)
+- `state_transition_to_row.id` assert `#tr#` 格式
+- `_dt_to_sql` naive datetime raise; `_sql_to_dt` naive → log.warning + 补 UTC
+
+**datetime 精度契约**:
+- SQL 侧毫秒 (`2026-07-20T10:30:00.123Z`), Pydantic 侧微秒
+- `_dt_to_sql` 截断到毫秒对齐 SQLite `strftime('%f')` 语义 (非四舍五入)
+- 涉及字段: `Commitment.deadline` / `StateTransition.transition_time`
+
+**W2 已知限制** (演化):
+- `mb_core.StateTransition` 无 id 字段是架构漂移, mapper 用 NamedTuple 弥补;
+  未来加 `StateTransitionId` TypeAlias 时统一 (记 TECHNICAL.md §7.2)
+- JSON TEXT 列查询困境 (`supporting_utterance_ids LIKE '%uid%'` 假阳性): W3+
+  引入 `decisions_utterances` / `commitments_utterances` 独立 join 表 (ADR-006 预告)
+- `Utterance.speaker_id=NULL` 三语义 (原文无 / SET NULL / adapter fallback) mapper 不区分,
+  一律 `SpeakerInfo(display_name="unknown", confidence=0.0)`; 下游按 Repository 层
+  上下文判定, 不依赖 confidence
+- `seq_from_utterance_id` helper 推到 sqlite_repo 层 (需 max(seq)+1 fallback 上下文)
+
+### 3.16 `mb_storage.sqlite_repo` (Task 23, W2 阶段第三步)
+
+```python
+from mb_storage.sqlite_repo import insert_meeting, MeetingAlreadyExistsError
+from mb_storage.schema import open_database, close_database
+
+conn = open_database(settings.data_root)
+try:
+    insert_meeting(conn, pipeline_output, project_id="proj_hotfix")  # None 亦可
+except MeetingAlreadyExistsError as e:
+    st.info(f"此转写已导入 (meeting_id={e.meeting_id}), 跳过重复处理")
+finally:
+    close_database(conn)
+```
+
+**顶层入口 `insert_meeting(conn, output, *, project_id=None)`** — 单事务写入完整
+`PipelineOutput` 到 SQLite 6 张表 + FTS5 同步. 6 阶段:
+
+1. `_ensure_project(conn, project_id)` — project_id=None 时跳过, 否则 INSERT OR IGNORE
+2. `_insert_meeting_row` — meetings 一行 (title 从 Pass1, started_at 从 raw.meta,
+   source 从 adapter.platform)
+3. `_insert_participants` — 从所有 speaker.display_name 集合建 participants,
+   返回 `{display_name → participant_id}` map ("unknown" 不建行)
+4. `_insert_utterances_batch` — executemany INSERT utterances + `INSERT INTO
+   utterances_fts SELECT rowid, text FROM utterances WHERE meeting_id=?` 同步 FTS5
+5. `_insert_decisions` — mapper.decision_to_row + executemany
+6. `_insert_commitments` — `Commitment(**draft.model_dump())` 组装 + `_resolve_or_create_owner`
+   反查/新建 owner participant + mapper.commitment_to_row + executemany
+
+**幂等契约** (架构 §5.1 line 25):
+- SELECT-first check: meeting_id 已入库 → raise `MeetingAlreadyExistsError` (信号, 非错误)
+- **多进程 race 保护**: `sqlite3.IntegrityError` catch 后再 SELECT, 若 meeting 确实存在
+  改抛 MeetingAlreadyExistsError, 语义与单进程一致
+- 不用 `INSERT OR IGNORE` on meetings: 幂等命中时应完全跳过下游子表插入, 避免
+  meetings 跳过但 utterances 试图插入然后 FK 冲突
+
+**事务契约**: 显式 `BEGIN → 6 阶段 → COMMIT / except → ROLLBACK`. Python stdlib
+sqlite3 默认 `isolation_level=""` 只在 DML 前隐式 BEGIN, DDL 不触发, 显式事务
+保证契约清晰. 任一子步骤失败整体 rollback, 无孤儿数据.
+
+**FTS5 手动 sync**: `utterances_fts` 是 external-content 表 (schema.py DDL),
+不复制文本. 本文件在 utterances INSERT 后立即
+`INSERT INTO utterances_fts (rowid, text) SELECT rowid, text FROM utterances WHERE meeting_id=?`
+一次性同步全 meeting utterances. **不用触发器**: 触发器一旦进 DDL, 修改 tokenizer /
+增列时需 DROP+CREATE, 手动 sync 让 Repository 层完全控制 FTS5 生命周期; W3+ 若
+写入路径变多再迁触发器.
+
+**Participant 反查策略**:
+- `_insert_participants` 从所有 utterance.speaker.display_name 集合预建 (map 用于
+  utterance.speaker_id FK)
+- `_resolve_or_create_owner` 单条 INSERT: LLM Commitment.owner 若与 speaker 名字
+  不一致 (LLM 归并出的规范化名字), 补建一行 participant, 保证 commitments.owner_participant_id
+  FK 有效
+- W6 CommitmentTracker 起做别名/异名消解 (unified_person_id 补齐)
+
+**入参验证**:
+- `project_id=""` (含 whitespace-only) raise ValueError: 避免 Streamlit `st.text_input`
+  默认值透传建立 phantom project 行
+- `utterance_id` 后缀通过 `seq_from_utterance_id` parse: 若格式非法立即 ValueError
+
+**Thread-safety**: 本函数不加锁. `schema.open_database(check_same_thread=False)` 允许
+跨线程访问 conn, Streamlit 若 `st.cache_resource` 缓存 conn + 多 tab 并发,
+**caller 必须** 外部 `threading.Lock` 串行化, 否则两个 BEGIN/COMMIT 交错会破坏事务
+原子性 (SQLITE_BUSY 或部分数据丢失).
+
+**契约 assert (模块加载时 fail-fast)**: `_assert_commitment_draft_contract` 校验
+`CommitmentDraft.model_fields ⊂ Commitment.model_fields` 且 Commitment 独有字段皆有
+default. 若未来 Commitment 加 required 无 default 字段, `import mb_storage.sqlite_repo`
+立即 crash 而非 `insert_meeting` 调用时 crash, 便于 W6+ 定位.
+
+**Observability**:
+- start/done: `_log.info` 含 meeting_id + 计数 (utterances/speakers/decisions/commitments)
+- rollback: `_log.error` 含 meeting_id + `type(exc).__name__` (不 exc_info,
+  避免 traceback 里 SQL 参数 PII 泄露)
+- race_hit: `_log.info` 记录 catch IntegrityError 后 改抛 MeetingAlreadyExistsError
+
+**未来接口边界 (已由 ADR-007 修正)**:
+- 架构 §4.4 line 331-337 原写 SQLite → Chroma staging → rename；Task 26 证实 rename
+  不是 merge，不能 promote 到已存在的 singleton `mb_chunks`
+- `sqlite_repo.insert_meeting()` 继续只做 SQLite；Task 27 用独立 `saga.py` 编排两个
+  repository primitive，不给本函数塞 `chroma_repo` kwarg
+- stable-main record-level upsert + durable status/compensation/reconcile 由 Task 27/28 决定
+
+**W2 已知限制**:
+- **不含** 查询函数 (SELECT / list_meetings / get_commitment_by_id) — 下一 Task
+- **不含** UPDATE / DELETE (state_transitions 追加 + commitments.current_state 更新) — W6
+- **不含** Chroma 联动 — ADR-004 spike 后独立 Task
+- **不含** state_transitions 写入 (无 pipeline 直接产物, W6 CommitmentTracker 时才用)
+- FTS5 `tokenize='unicode61'` 对 CJK 按 codepoint 切, 单字查询命中过多 (W3 中期评估
+  jieba tokenizer)
+- **附带升级 mappers.py**: `_dt_to_sql/_sql_to_dt` 提升为公共 `dt_to_sql/sql_to_dt`
+  (保留 backward-compat alias), sqlite_repo 顶层 import.
+
+### 3.17 `mb_storage.sqlite_repo` 查询路径 (Task 24)
+
+**只读返回类型**:
+- `MeetingRecord(frozen=True, slots=True)`: meetings 持久化元数据投影；不冒充
+  RawTranscript 或 MeetingExtraction
+- `UtteranceSearchHit`: `Utterance + meeting_id/title + seq + bm25_score`；FTS5 BM25
+  原始值越小越相关
+- `DecisionAncestor`: `Decision + depth`；depth=1 是直接 parent
+
+**公开查询 API**:
+- `get_meeting(conn, meeting_id) -> MeetingRecord | None`
+- `list_meetings(conn, *, project_id=None, limit=50, offset=0)`：project_id=None
+  表示不过滤；`julianday(COALESCE(started_at, created_at)) DESC, id DESC`，正确统一
+  Z 与带 offset ISO 时间并稳定分页
+- `get_utterances_by_meeting`：JOIN participant，按 seq/id 稳定升序
+- `get_decisions_by_meeting`：经 `row_to_decision` hydrate
+- `get_commitments_by_meeting`：JOIN owner，返回 `CommitmentWithState`
+- `search_utterances`：FTS5 MATCH + BM25，可按 meeting_id 过滤；排序
+  `bm25, meeting_id, seq, id` 全序；query 最长 1000 字符
+- `get_decision_ancestors`：recursive CTE，最近 parent→最远 ancestor；path 防长环；
+  max_depth 1..1000
+
+**连接兼容**:
+- `_execute_row/_execute_rows` 使用 cursor-local `row_factory=sqlite3.Row`
+- 兼容 `open_database()` 和普通 `sqlite3.connect()`；不修改 conn.row_factory
+- 查询函数不 commit/rollback、不管理 connection 生命周期
+
+**参数护栏**:
+- `_validate_int` 显式拒绝 bool/float；limit 1..500、offset 0..2^63-1、
+  max_depth 1..1000
+- FTS query 空白/超过 1000 字符前置 ValueError；非法高级 MATCH 语法原样抛
+  sqlite3.OperationalError，由 UI 转友好提示
+
+**Concurrency 契约补强**:
+- WAL 只隔离不同 connection，不隔离同一 connection 的未提交事务
+- 同一 connection 的所有读写必须共用同一把 `threading.RLock`，否则读线程可能看到
+  meetings 已插入但 utterances 尚未插入的半成品
+- 推荐 Streamlit 缓存 `(conn, RLock)`，或每 session 独立 connection、仅共享 DB 路径
+
+**验证**:
+- 会议详情/项目过滤/分页、四类 hydrate、FTS5 全局+meeting 过滤、BM25、非法语法、
+  决策祖先/深度限制/长环防护均通过
+- 普通 tuple connection、跨时区排序、bool/float/超 int64 参数、FTS 长度上限专项通过
+- 3 轮审查：首轮 1 major + 5 minor，全部修复；收敛 ALL_FIXED，无新 findings
+
+### 3.18 `mb_storage.chroma_repo` (Task 26, ADR-007)
+
+**公开 API**:
+
+- `open_chroma_repo(data_root)` / `close_chroma_repo(repo)`: 固定打开
+  `{data_root}/chroma` 的 cosine `mb_chunks`; `embedding_function=None`; close 幂等释放
+  shared System ref 与 Windows SQLite 文件锁
+- `upsert_chunks(repo, output, embeddings, embedder_version, project_id=None)`: 接收预计算
+  embedding map, 全量校验后 record-level upsert；不在 storage 内调 SiliconFlow
+- `query_chunks`: 单向量 dense query；强制 embedder_version 隔离；多条件显式 `$and`
+- `get_chunks` / `get_chunk_ids`: typed hydrate + filter + 1..500 分页
+- `count_chunks`; `delete_chunks_by_ids` (operation-scoped primitive);
+  `delete_chunks_by_meeting` (显式破坏性 primitive)
+
+**项目自有返回类型**: `ChunkMetadata` / `StoredChunk` / `DenseChunkHit` frozen slots
+dataclass；不直接返回 `RetrievedChunk`（后者还需 SQLite meeting title/date 与 hybrid 分数）。
+Chroma 可选列、列长错位、ID/metadata meeting/level/seq 交叉不一致统一抛
+`ChromaResultError`，不允许 `zip` 静默截断。
+
+**Metadata contract**:
+
+- unknown project 以私有 sentinel 存储、hydrate 回 None；unknown meeting time 明确写 0
+- L2 speaker 固化取 `Chunk.speakers[0]`; topic 暂保留 `topic_labels_csv`
+- decision/commitment flags 用 chunk utterance IDs 与 Pass2 citations 交集计算
+- 每次写/查显式 embedder_version；不持久化当前 schema 不存在的 `L2_summary`
+
+**写入护栏**:
+
+- PipelineOutput 的 extraction/raw meeting、L1↔raw、L2 派生 text/speaker/time/citations 一致性
+- embedding key 等集、同维、非空、非 bool real scalar；按 Chroma 实际 float32 表示拒绝
+  overflow、逐分量 underflow、NaN/Inf 和零向量
+- 全量验证完成后才按 500 条批次 `upsert`; 多批中段失败的补偿留给 Task 27/28
+- 不记录正文或向量，只记录 meeting_id 和计数
+
+**顺带完成 W2 provenance validator**:
+
+- Pass1 draft 只要含任一 raw 不存在的 utterance ID 就整 draft 跳过，不再静默保留幽灵引用
+- Pass2 每个 Decision/CommitmentDraft 的 entity ID 必须属于当前 meeting，citations 必须是当前
+  L2 chunk 的子集；违反时走 Pipeline 单 chunk 降级路径
+- Pipeline latency 不再 round 到 3 位后写 0.0，保留真实正值
+
+**边界**: staging、rename/promote、SQLite 双写顺序、补偿权威、reconcile 均未进入本模块；
+ADR-007 说明 rename 不是 merge，Task 27 必须基于稳定 collection 重新设计 saga。
+
+**验证**: 39/39 pytest 全绿；Task 26 目标文件 Ruff 全绿；`chroma_repo.py` focused mypy
+(`--follow-untyped-imports`) 全绿；4 轮对抗/收敛审查最终无 critical/major。
+
 ---
 
 ## 4. 关键契约
@@ -464,6 +757,8 @@ seq 一律 5 位 zero-pad, 5-10 位十进制 (上限 99_999_999)。
 | 003 | schema/SQL 字段名解耦 + Pass1 用 Draft | Accepted |
 | 004 | chromadb 从 0.5 升级到 1.x | Accepted |
 | 005 | structured() 默认 json_object 不走 strict | Accepted |
+| 006 | mb_storage.schema DDL 补齐架构 §4.4 与 Pydantic schema 漂移 (7 列 + 5 CHECK + 5 FK SET NULL) | Accepted |
+| 007 | Chroma 稳定单 collection 与 Saga 边界 (rename 非 merge) | Accepted |
 
 ---
 
@@ -514,7 +809,8 @@ asyncio.run(main())
 | **C: Ingest 层** | 9-12 | ✅ 全部完成 |
 | **D: Chunker** | 13-15 | ✅ 全部完成 |
 | **E: Pipeline 空壳** | 16-18 | ✅ 全部完成 |
-| **F: 冒烟测试** | 19-20 | ✅ 全部完成 (4/4 test 绿, 3.26s) |
+| **F: 冒烟测试** | 19-20 | ✅ 全部完成 (5/5 test 绿, 0.74s) |
+| **W2 · Storage 层** | 21+ | 🚧 进行中 (Task 21-24 SQLite schema/mappers/写入/查询路径完成) |
 
 ### 6.2 已完成 Task 明细
 
@@ -553,8 +849,14 @@ asyncio.run(main())
 | 18 | run_pipeline + PipelineOutput dataclass + _assemble_l2_chunks_from_pass1 + _run_pass2_across_chunks + _run_pass4_safe (关键节点, **1 critical Pass4 placeholder + 1 critical contract gap fix**) | pipeline.py | 3 (2 并行 + 收敛) |
 | 19 | tests/conftest.py 6 fixture (tiny_srt_multi/monologue + pass1/2/4 factory + make_fake_llm + test_settings + make_meeting_id_helper) + pyproject asyncio_mode=auto | tests/conftest.py + pyproject.toml | 1 (**1 critical Pass4 fixture 237→400+ char + 2 major 参数化/前置校验**) |
 | 20 | tests/integration/test_pipeline_smoke.py 端到端冒烟 (multispeaker happy + monologue fallback + pass1 exception fallback + Pass4 fallback + meeting_id 幂等) | tests/integration/test_pipeline_smoke.py | 1 (**2 major queue 错序 + under-assert 修**, 5/5 test 绿 0.16s) |
+| 21 | mb_storage/schema.py DDL (8 主表 + FTS5) + open_database + apply_pragmas + initialize_schema + close_database + MIN_SQLITE_VERSION guard + ADR-006 (关键节点, W2 阶段第一步) | packages/storage/src/mb_storage/schema.py + docs/adr/006 | 3 (2 并行 + 收敛; **3 critical 架构漂移列缺失 + 7 major FK/CHECK/事务/threading 全修**, W1 5/5 冒烟无回归) |
+| 22 | mb_storage/mappers.py 8 个双向映射 (Utterance/Decision/Commitment/StateTransition) + `_get(sqlite3.Row|dict)` helper + `_dt_to_sql/_sql_to_dt` ms 精度 + `_list_to_json/_json_to_list` + `_COMMITMENT_STATES` runtime 校验 + `CommitmentWithState/StateTransitionWithId` NamedTuple + owner 双向保护 (关键节点, ADR-003 决策 2 落地) | packages/storage/src/mb_storage/mappers.py | 3 (2 并行 + 收敛; **2 major sqlite3.Row 无 .get + owner 静默污染 全修**, W1 5/5 冒烟 0.18s 无回归) |
+| 23 | mb_storage/sqlite_repo.py `insert_meeting(conn, output, *, project_id=None)` 单事务 6 阶段写入 + FTS5 手动 sync + 幂等 SELECT-first + TOCTOU 多进程 race 保护 + `_assert_commitment_draft_contract` 模块加载时 fail-fast + `_resolve_or_create_owner` LLM owner lazy 补建 + `seq_from_utterance_id` helper + `MeetingAlreadyExistsError` 信号异常 + 顺带提升 mappers.py `dt_to_sql/sql_to_dt` 到公共 API (关键节点, W2 阶段第三步) | packages/storage/src/mb_storage/sqlite_repo.py + packages/storage/src/mb_storage/mappers.py | 3 (2 并行 + 收敛; **3 major TOCTOU/project_id 空串/PII log + 6 minor + 1 新 nit f-string 全修**, W1 5/5 冒烟 0.15s 无回归) |
+| 24 | mb_storage/sqlite_repo.py 只读查询路径: `MeetingRecord` / `UtteranceSearchHit` / `DecisionAncestor`; get/list meetings; by-meeting utterances/decisions/commitments hydrate; FTS5 BM25 search; recursive CTE decision ancestors + path cycle guard; cursor-local sqlite3.Row; strict pagination/depth/query guards; concurrency RLock 契约 | packages/storage/src/mb_storage/sqlite_repo.py | 3 (2 并行 + 收敛; **1 major 同 connection 读写半成品 + 5 minor row_factory/类型/FTS长度/时区排序/稳定排序全修**, W1 5/5 冒烟 0.16s 无回归) |
+| 25 | ChromaDB 1.x API spike: PersistentClient 创建/持久化/重启; add/query/get(where)/upsert/update/delete; 单字段/$and/$or/$gte/bool/list `$contains`; 发现 1.x 支持 metadata list, 多字段 where 必须显式 `$and`, add() 重复 ID 静默跳过 | tests/storage/test_chromadb_1x_spike.py + docs/adr/004 | 2 (首轮 3 critical 主查询/时间范围/bool where + 4 major `$or`/update-delete/get(where) 等已修; 收敛审查无新增 critical/major; 7/7 spike + W1 5/5 = 12/12 全绿, 目标文件 Ruff 绿) |
+| 26 | mb_storage.chroma_repo: 稳定 cosine `mb_chunks`; explicit embeddings + float32 validation; PipelineOutput→metadata; record-level upsert; typed query/get; filter `$and`; version isolation; paginated IDs; exact-ID/meeting delete; idempotent close; ADR-007; 顺带 Pass1/Pass2 provenance validator | packages/storage/src/mb_storage/chroma_repo.py + tests/storage/test_chroma_repo.py + tests/integration/test_pipeline_provenance.py + docs/adr/007 | 4 (2 并行首轮 + 2 收敛; **12 major**: config/close/float32/result invariants/exact delete/Pipeline+citation integrity/np.float32/derived chunk/underflow 全修; 最终 []；39/39 test, focused Ruff+mypy 绿) |
 
-**累计**: **35 Task 完成, 52+ 轮独立 review, 消化 255+ findings** (含 13 critical / 59+ major)。**W1 全部收官, 5/5 冒烟测试 0.16s 通过**。
+**累计**: **41 Task 完成, 70+ 轮独立 review, 消化 358+ findings** (含 22 critical / 91+ major)。**W1 全部收官, W2 Task 21-26 完成**。
 
 ### 6.3 W1 收官验证
 
@@ -565,9 +867,15 @@ asyncio.run(main())
 - `test_pipeline_pass4_fallback_on_llm_error`: FakeLLM 队列耗尽 → placeholder Pass4Result (含 "失败")
 - `test_pipeline_meeting_id_stable_across_runs`: 两次运行 meeting_id + utterance_id 完全一致
 
-**下一步 (W2 起点, 待用户确认)**:
-- Task 21+: Storage 层落地 (SQLite + FTS5 + Chroma), 消费 PipelineOutput 落表
-- ADR-004 chromadb 1.x spike 需先跑 (Task 12 已标注前置)
+**下一步 (W2 进行中)**:
+- ✅ Task 21: `mb_storage.schema` DDL + open_database (含 ADR-006 补齐架构漂移)
+- ✅ Task 22: `mb_storage.mappers` 8 个双向映射 (ADR-003 决策 2 落地)
+- ✅ Task 23: `mb_storage.sqlite_repo` insert_meeting 写入路径 + FTS5 手动 sync
+- ✅ Task 24: `mb_storage.sqlite_repo` 只读查询 + FTS5 search + 决策祖先 CTE
+- ✅ Task 25: ChromaDB 1.x API spike (7/7 测试全绿, ADR-004 验证结论更新)
+- ✅ Task 26: `mb_storage.chroma_repo` 单 collection CRUD + metadata + typed dense query (ADR-007)
+- Task 27: 基于 ADR-007 设计 SQLite + stable `mb_chunks` record-level upsert + durable status/compensation saga（不使用 collection rename）
+- Task 28: reconcile / 崩溃恢复与一致性检查
 - Streamlit UI (apps/web) 从 W3 起
 
 ---
@@ -587,13 +895,27 @@ asyncio.run(main())
 ### 7.2 架构文档漂移
 
 - **架构 §4.4 line 313 写 chromadb 0.5** → 已升 1.x (ADR-004), 架构文档待改
+- **架构 §4.4 line 323 写 Chroma metadata 不支持 list** → 1.5.9 已支持 list + `$contains`; Task 25 spike 实证, 正式 chroma_repo 可用原生 list 或为跨库兼容保留 CSV
+- **架构 §4.4 line 328 多字段 where 用同级多 key** → 1.5.9 会 `ValueError: Expected where to have exactly one operator`; 必须改成 `{"$and": [{"project_id": pid}, {"level": "L2"}, ...]}` (ADR-004 Task 25 note)
+- **架构 §4.4 line 331-336 staging collection → rename 到已有单例主 collection** → rename 只改 collection 名、不 merge records；第二场会议起与已存在 `mb_chunks` 冲突。Task 26 固定 stable `mb_chunks` + record-level upsert；Task 27 按 ADR-007 另定 durable status/compensation/reconcile 协议
 - **架构 §5.1 line 507 `ingestion_warnings: list[str]`** → 已删, 由 Degradation 结构化替代 (ADR-002)
 - **架构 §5.5 StateTransition 代码块缺 `commitment_id` 字段** → schema 已加 (Task 1d 落地),
   架构文档待补
 - **架构 §4.5.2 line 385 "每次 transition 必须留 evidence_chunk_id"** → schema 只对 LLM
   trigger 强制, 架构文档措辞待澄清
+- **架构 §4.4 line 297-307 DDL 与 Pydantic schema 系统性漂移** → 已在 Task 21 mb_storage.schema
+  补齐 (ADR-006, 7 列 + 5 CHECK + 5 FK SET NULL). 架构 §4.4 DDL 代码块待同步补:
+  decisions 加 `made_by, quote`; commitments 加 `supporting_utterance_ids, quote, confidence`;
+  state_transitions 加 `confidence`; 5 处 FK 加 ON DELETE SET NULL; 5 处枚举列加 CHECK
+- **`mb_core.schemas.StateTransition` 无 id 字段但 DDL 侧是 PRIMARY KEY** → Task 22 mapper
+  用 `StateTransitionWithId` NamedTuple 弥补 (caller 单独传/收 id). 未来若需要 Pydantic
+  侧承载 id, 加 `StateTransitionId` TypeAlias + 相应 pattern, mapper additive 更新
 
-### 7.3 Task 12 (mb-storage) 落地前需先跑 chromadb 1.x spike (ADR-004 验证清单)
+### 7.3 Task 25 ChromaDB 1.x spike 验证结论
+
+- ADR-004 前置清单已于 2026-07-22 完成, 详见 `tests/storage/test_chromadb_1x_spike.py` 与 ADR-004 末尾验证表
+- 正式 `chroma_repo` 必须: 多字段 where 显式 `$and`; 更新已有 ID 用 `upsert()`; list metadata 可用 `$contains`
+- 架构文档 §4.4 line 323 / 328 的 0.5 时代假设需按 §7.2 漂移项修订
 
 ---
 
@@ -627,3 +949,45 @@ asyncio.run(main())
   Task 20 含 2 major 修: (1) monologue 队列错序致 Pass4 静默走 placeholder → 改精确队列 + 身份断言强绑 fixture; (2) happy path 只断 len>=300 无法区分 fixture vs placeholder → 加身份/latency/version 精确断言;
   加 test_pipeline_pass1_llm_exception_fallback 覆盖异常兜底 gap;
   **5/5 test 绿 0.16s, W1 阶段 F 收官, W1 全部 Task 0-20 完成 (含 W1 阶段 A/B/C/D/E/F)**
+- 2026-07-20 · **W2 启动** · Task 21 `mb_storage.schema` 落地 (packages/storage/src/mb_storage/schema.py):
+  8 主表 (projects/meetings/participants/utterances/utterances_fts/decisions/commitments/state_transitions) + PRAGMA + 幂等 initialize_schema + open_database + close_database;
+  3 轮审查 (2 并行契约+SQLite 机制 + 1 收敛), 消化 18 findings (3 critical + 7 major + 7 minor + 1 nit) 全部 FIXED;
+  含 3 critical **架构 §4.4 DDL 与 Pydantic schema 系统性漂移修复** (ADR-006): decisions.made_by/quote; commitments.supporting_utterance_ids/quote/confidence; state_transitions.confidence;
+  含 7 major: 显式 BEGIN/COMMIT/ROLLBACK 事务替代 `with conn:` (stdlib sqlite3 DDL 不隐式 BEGIN); `check_same_thread=False` 默认 (Streamlit rerun 跨线程); 5 处 FK ON DELETE SET NULL (单删 participant/证据 meeting 不阻塞); 5 处 CHECK 约束 (值集 100% 对齐 mb_core.schemas Literal, 私有常量承载);
+  含 7 minor: parent_decision_id CHECK 防自环; filename 路径遍历 docstring 警告; created_at 精度契约节; MIN_SQLITE_VERSION=3.35 前置检查; close_database checkpoint helper; PermissionError docstring; 首次创建 vs 打开已有 log.info 分支;
+  **W1 5/5 冒烟测试 0.74s 无回归**; ADR-006 记录架构漂移修复决策
+- 2026-07-20 · Task 22 `mb_storage.mappers` 落地 (packages/storage/src/mb_storage/mappers.py):
+  8 个双向映射函数 (Utterance/Decision/Commitment/StateTransition forward+reverse) + 4 TypedDict + 2 NamedTuple (CommitmentWithState / StateTransitionWithId);
+  3 轮审查 (2 并行契约+边界 + 1 收敛), 消化 19 findings (2 major + 8 minor + 9 nit) 全部 FIXED/SKIPPED;
+  含 2 major: (1) **`sqlite3.Row` 无 `.get()` 方法**, reverse mapper 全用 `row.get()` 会 AttributeError → 加 `_get(row, key, default)` helper 兼容 sqlite3.Row 和 dict, caller 无需 `dict(row)` 转换; (2) **`row_to_commitment` 用 "unknown" 静默填充 owner 破坏 round-trip** → forward+reverse 双向保护: forward 时 `pid=None` 且 `c.owner != "unknown"` raise; reverse 时 `pid != None` 但 `owner_display_name=None` (JOIN 失败) raise;
+  含 minor: `current_state` runtime 校验 (`_COMMITMENT_STATES = frozenset(get_args(CommitmentState))`); `parent_decision_id` 空串 → None; `_sql_to_dt` naive datetime → log.warning; `row_to_commitment` / `row_to_state_transition` 用 NamedTuple 双值返 (向后兼容 tuple unpack); `state_transition_to_row.id` assert `#tr#` 格式;
+  含 nit 已修: TypedDict + NamedTuple 加入 `__all__`; docstring 加 speaker_id=NULL 三语义 / JSON TEXT 列 W3 重构点 / datetime 精度契约涉及字段;
+  ADR-003 决策 2 (statement→content, action→content, deadline→due_date) 全部落地; StateTransition.id 契约漂移由 `StateTransitionWithId` NamedTuple 弥补, 已记 TECHNICAL.md §7.2;
+  **W1 5/5 冒烟测试 0.18s 无回归**; ruff + mypy 双绿
+- 2026-07-20 · Task 23 `mb_storage.sqlite_repo` 落地 (packages/storage/src/mb_storage/sqlite_repo.py):
+  写入路径顶层入口 `insert_meeting(conn, output, *, project_id=None)` 单事务 6 阶段 (ensure_project → insert_meeting_row → insert_participants → insert_utterances_batch + FTS5 sync → insert_decisions → insert_commitments) + `MeetingAlreadyExistsError` 幂等信号 + `_resolve_or_create_owner` LLM owner lazy 补建 + `seq_from_utterance_id` helper + 模块加载时 `_assert_commitment_draft_contract` fail-fast + 顺带提升 mappers.py `dt_to_sql/sql_to_dt` 到公共 API;
+  3 轮审查 (2 并行数据完整性+未来集成 + 1 收敛), 消化 15 findings (3 major + 8 minor + 4 nit + 1 收敛新发现 f-string bug) 全部 FIXED;
+  含 3 major: (1) **TOCTOU race**: 多进程 race 下第二 writer 抛 sqlite3.IntegrityError 而非 MeetingAlreadyExistsError → catch IntegrityError + 再 SELECT 一次, 若存在则改抛 MeetingAlreadyExistsError, 语义与单进程一致; (2) **project_id="" phantom project** (Streamlit UI 默认值透传): → `insert_meeting` 顶部 `strip()` gate raise ValueError; (3) **`_log.exception` traceback 泄露 SQL 参数 PII**: → 改 `_log.error` + `type(exc).__name__`, 不 exc_info;
+  含 minor 全修: pass1.title 死代码 fallback 删; `_upsert_participants` → `_insert_participants` (无 UPSERT 语义); `_dt_to_sql` 提升 `dt_to_sql` public; `Commitment(**draft.model_dump())` 契约模块加载 assert (fail-fast 而非运行时 crash); sorted(speaker_names) UI 顺序 docstring 明示"仅内部序"; Chroma saga hook docstring 声明 kwarg 扩参 predefined; Thread-safety Notes 段; `_resolve_or_create_owner` 单条 INSERT 有意为之 docstring;
+  含 nit 全修: `_INSERT_STAGE_ORDER` "W4 progress_callback anchor" 注释; `seq_from_utterance_id` 上界 docstring; **收敛新发现 f-string bug**: `_assert_commitment_draft_contract` 错误消息第三行漏 `f` 前缀导致 `{f}` 不插值, 已修;
+  smoke 全绿 (真 pipeline → insert_meeting 端到端 + 幂等 + rollback + TOCTOU race 模拟 + FTS5 search 'API' 命中); **W1 5/5 冒烟测试 0.15s 无回归**; ruff + mypy 双绿
+- 2026-07-22 · Task 24 `mb_storage.sqlite_repo` 只读查询路径完成:
+  新增 `MeetingRecord` / `UtteranceSearchHit` / `DecisionAncestor` 冻结返回类型; `get_meeting` / `list_meetings`; 按会议 hydrate utterances/decisions/commitments; FTS5 BM25 `search_utterances`; recursive CTE `get_decision_ancestors` (path 防环 + max_depth).
+  3 轮审查 (2 并行 SQL/FTS5/CTE + API/Streamlit + 1 收敛), 首轮 1 major + 5 minor, 全部 FIXED, 收敛 ALL_FIXED new_findings=[].
+  **1 major 修**: 同一 sqlite connection 的读线程会看到写线程未提交的半成品, WAL 无法隔离同一 conn → 模块契约改为同 connection 全部读写共用同一把 `threading.RLock`, 或每 session 独立 connection.
+  **5 minor 修**: (1) cursor-local `row_factory=sqlite3.Row`, 兼容普通 sqlite3.connect 且不污染 conn; (2) `_validate_int` 拒 bool/float, offset 限 int64; (3) FTS query 最长 1000 字符; (4) list_meetings 改 `julianday` 正确排序不同时区 offset; (5) FTS 排序末尾加 `u.id` 全序.
+  smoke 全绿: meeting list/filter/page, 3 类 hydrate, FTS global/filter/BM25/invalid syntax, ancestor CTE/depth/cycle; 专项普通 tuple connection + 跨时区排序 + strict int + FTS length 全绿; **W1 5/5 冒烟 0.16s 无回归**, ruff + mypy 双绿.
+- 2026-07-22 · Task 25 ChromaDB 1.x API spike 验证完成:
+  7 项测试覆盖 PersistentClient 创建/持久化/重启, add/query/where/upsert/update/delete/边界; 使用固定随机种子生成确定性向量, 显式传入 embeddings, 零外部 API/模型下载依赖, 全部走 tmp_path.
+  **7/7 spike + W1 5/5 = 12/12 回归全绿, 目标文件 Ruff 全绿.** 首轮对抗审查发现 3 critical + 4 major 核心缺口并全修; 收敛审查无新增 critical/major.
+  **关键发现**: (1) ChromaDB 1.5.9 支持 metadata list 值 + $contains 操作符 (架构 §4.4 "不支持 list" 假设基于 0.5, 可更新); (2) `add()` 重复 ID 静默跳过 (不覆盖), 需 upsert 语义时用 `collection.upsert()`; (3) 多字段 where 不接受同级多 key, 必须显式 `$and`.
+  全仓基线补充: `ruff check .` 仍有 3 个与本 Task 无关的既存 unused-import (tests/conftest.py 1, test_pipeline_smoke.py 2); `mypy packages/` 仍有 mb_llm/client.py 2 个既存错误. Task 25 未修改这些文件.
+  类型检查补充: 单独对第三方集成测试跑 mypy 暴露 ChromaDB 1.5.9 stubs 与运行时 API 不一致的 49 项错误, 不作为项目门禁通过项声明.
+  ADR-004 验证结论已更新; 为 Task 26 `chroma_repo` 提供决策依据.
+- 2026-07-22 · Task 26 `mb_storage.chroma_repo` + ADR-007 完成:
+  稳定 cosine `mb_chunks`、预计算 embedding map、全量前置校验、record-level upsert、typed dense query/get、显式 `$and` filters、embedder version 隔离、分页 ID scan、精确 ID/meeting delete、幂等 client close 全部落地.
+  Metadata 固化 unknown project sentinel/unknown time=0/首 speaker/CSV topic/citation intersection；结果 hydration 防缺列、错位及 ID/meeting/level/seq 不一致.
+  顺带完成既定 W2 provenance validator: Pass1 含任一 missing utterance ID 整 draft 跳过；Pass2 entity meeting + citation subset 强校验；Pipeline latency 保留未 round 正值.
+  4 轮审查: 首轮双 agent 共 9 major（另有 2 个超出 Task 26 的 schema/saga 设计项）全部当前范围修复；收敛 2 major（np.float32、raw-derived chunk）和最终 1 major（逐分量 float32 underflow）全修，最终 verify `[]`.
+  **39/39 pytest 全绿；目标文件 Ruff 全绿；chroma_repo focused mypy 全绿；git diff --check 无 whitespace error.**
+  ADR-007 明确 collection rename 不是 merge，Task 27 改走 stable-main record-level saga 设计。
