@@ -262,7 +262,7 @@ async def run_pipeline(
     model_used = model or "deepseek-chat"  # W1 硬编码, W2 从 settings/llm 拿 (见 docstring)
     pipeline_meta = PipelineMeta(
         total_cost_usd=0.0,  # W1 硬编码, W2 从 structlog trace 聚合
-        total_latency_s=round(latency_s, 3),
+        total_latency_s=latency_s,
         model_used=model_used,
         pipeline_version=_MB_CORE_VERSION,
     )
@@ -311,6 +311,18 @@ def _assemble_l2_chunks_from_pass1(
     chunks: list[Chunk] = []
     for draft in pass1.chunks:
         utts_opt = [utt_by_id.get(uid) for uid in draft.utterance_ids]
+        missing_ids = [
+            uid for uid, utterance in zip(draft.utterance_ids, utts_opt, strict=True)
+            if utterance is None
+        ]
+        if missing_ids:
+            _log.warning(
+                "pipeline.pass1_draft_skipped chunk_id=%s reason=%d missing utterance_ids",
+                draft.chunk_id,
+                len(missing_ids),
+            )
+            continue
+        # 上面已排除 None；局部 cast 避免把错误 draft 的不存在 ID 静默保留进 Chunk。
         utts = [u for u in utts_opt if u is not None]
         if len(utts) < 2:
             _log.warning(

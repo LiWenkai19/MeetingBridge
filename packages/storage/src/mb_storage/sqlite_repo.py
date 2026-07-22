@@ -1,0 +1,947 @@
+"""
+mb_storage.sqlite_repo — SQLite 具体读写函数 (Task 23-24, W2 Storage)
+===================================================================
+
+架构 §6 line 660 明确 "具体函数, 不做抽象 Repository". 本文件集中 SQLite CRUD:
+Task 23 消费 `PipelineOutput` 单事务写完 6 张主表 + FTS5 同步; Task 24 补只读查询
+(meeting 列表/详情、按会议 hydrate、FTS5 搜索、决策祖先递归 CTE).
+
+## Task 23 落地范围
+
+**含**:
+- `insert_meeting(conn, output, *, project_id=None)` — 顶层 saga 式入口, 单事务包
+  6 张表 INSERT + FTS5 sync
+- 模块私有 helpers (`_ensure_project` / `_insert_meeting_row` / `_insert_participants` /
+  `_insert_utterances_batch` / `_insert_decisions` / `_insert_commitments`)
+- `seq_from_utterance_id(uid)` — Task 22 backlog helper (从 `#00042` 后缀 parse int)
+- 幂等: `INSERT OR IGNORE` on meetings.id + participants (display_name, meeting_id)
+  唯一约束由业务侧保证 (participant.id 由本文件生成: `{meeting_id}#p#{seq}`)
+
+**不含** (下一 Task 或更后):
+- 查询 (SELECT / list_meetings / get_commitment_by_id / get_transitions_by_commitment)
+- UPDATE / DELETE (state_transitions 追加 + commitments.current_state 更新)
+- Chroma 联动 (架构 §4.4 line 331-337 saga 的 Chroma 段) — ADR-004 spike 通过后独立 Task
+- state_transitions 写入 (无 pipeline 直接产物, W6 CommitmentTracker 时才用)
+- FTS5 AFTER INSERT/UPDATE/DELETE triggers — 本 Task 用**手动 INSERT INTO
+  utterances_fts** 显式同步, 避免过早把 sync 语义绑进 DDL. 未来若 Repository 层
+  写入路径增多且分散, 迁到 triggers 更省心 (那时 schema.py DDL 补 triggers).
+
+## Task 24 落地范围 (只读查询)
+
+**含**:
+- `MeetingRecord` / `UtteranceSearchHit` 冻结只读返回类型
+- `get_meeting` / `list_meetings`
+- `get_utterances_by_meeting` / `get_decisions_by_meeting` /
+  `get_commitments_by_meeting`
+- `search_utterances` — FTS5 BM25, 可按 meeting_id 过滤
+- `get_decision_ancestors` — recursive CTE, 对应架构 §4.5.4 决策路径
+
+查询函数**不** commit/rollback, 不改变 connection 生命周期; sqlite3/Pydantic 异常
+原样冒出. `limit/offset` 统一前置校验, 避免负值被 SQLite 解释成特殊语义.
+
+**仍不含**:
+- UPDATE / DELETE (state_transitions 追加 + commitments.current_state 更新)
+- Chroma 联动 (架构 §4.4 line 331-337 saga 的 Chroma 段)
+- state_transitions 查询/写入 (W6 CommitmentTracker 时落地)
+
+## 幂等契约 (架构 §5.1 line 25 "同一转写两次跑 meeting_id 一致")
+
+- `meetings.id` = `blake3(canonical_text)[:16]`, 同转写重复入库不重复.
+- `insert_meeting` 用 **SELECT-first check**: 若 `meetings.id` 已存在, 直接 return
+  (early exit), 不 INSERT 任何行. 这与"部分插入后异常导致孤儿数据"分离 —— 后者由
+  单事务 rollback 兜住.
+- **不用** `INSERT OR IGNORE` on meetings: 幂等命中时应完全跳过下游子表插入, 而
+  不是 "meetings 跳过但 utterances 试图插入然后 FK 冲突". SELECT-first 显式易读.
+
+## 事务契约 (与 schema.py `initialize_schema` 对齐)
+
+Python stdlib sqlite3 `isolation_level=""` (默认) 只在 DML (INSERT/UPDATE/DELETE)
+前隐式 BEGIN. 本文件用显式 `BEGIN → 全部 INSERT → COMMIT / except → ROLLBACK`
+让 saga 语义一目了然, 避免依赖驱动的隐式行为在未来 Python 版本变化时踩坑.
+
+## FTS5 同步 (external-content 表)
+
+`utterances_fts` 是 external-content 表 (schema.py 声明), 不复制文本, 只索引.
+本文件手动:
+```sql
+INSERT INTO utterances_fts (rowid, text) VALUES ((SELECT rowid FROM utterances WHERE id=?), ?)
+```
+每条 utterance 一次. 用 `executemany` 批量.
+
+**不用触发器的理由**: 触发器一旦进 DDL, 修改 tokenizer / 增列时需要 DROP+CREATE
++ 重建索引. 手动 sync 让 Repository 层完全控制 FTS5 生命周期; W3+ 若 Repository
+层写入路径太分散再迁触发器 (那时 schema.py DDL 补 3 个 AFTER INSERT/UPDATE/DELETE).
+
+## Participant 反查策略
+
+`Commitment.owner` 是 str (display_name), DDL `commitments.owner_participant_id`
+是 FK. 本文件 `_insert_participants` 从所有 utterances 的 speaker.display_name 集合
+预建 participant 行, 返回 `{display_name -> participant_id}` map. 后续
+`_insert_commitments` 从这个 map 反查 (若 owner 名字未出现在 utterance speaker 中,
+额外建一个 participant 行).
+
+**W2 边界**: 名字匹配是精确字符串比对; W6 起 CommitmentTracker 做别名/异名消解.
+
+## Concurrency 契约
+
+schema.py `open_database(..., check_same_thread=False)` 允许跨线程使用 conn, 但
+**同一 connection 上的所有读写必须共用同一把 `threading.RLock` 串行化**:
+SQLite WAL 只隔离不同 connection, 不隔离同一 connection 内尚未提交的事务.
+若写线程已 INSERT meetings 但尚未 INSERT utterances, 另一读线程在同一 conn 调
+`get_meeting` 会看到会议、`get_utterances_by_meeting` 却返回空列表 (半成品).
+
+推荐二选一:
+1. Streamlit `st.cache_resource` 缓存 `(conn, RLock)`, 所有本文件函数都在同一 lock 内调用;
+2. 每个线程/session 单独 `open_database(data_root)`, 仅共享数据库路径 (WAL 隔离).
+
+本文件不内建 Lock, 避免模块全局锁与 connection 生命周期耦合.
+
+## 引用
+
+- 架构 §4.4 (line 292-341) — DDL + Saga 描述
+- 架构 §5.1 (line 500-508) — RawTranscript / meeting_id 幂等
+- ADR-003 (schema/SQL 字段名解耦) — mapper 层已处理
+- ADR-006 (Task 21 补齐 7 列 + CHECK + FK SET NULL)
+- mb_storage.schema (open_database / initialize_schema)
+- mb_storage.mappers (Utterance/Decision/Commitment forward)
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Final
+
+from mb_core.pipeline import PipelineOutput
+from mb_core.schemas import Commitment, CommitmentDraft, Decision, Utterance
+
+from mb_storage.mappers import (
+    CommitmentWithState,
+    commitment_to_row,
+    decision_to_row,
+    dt_to_sql,
+    row_to_commitment,
+    row_to_decision,
+    row_to_utterance,
+    sql_to_dt,
+    utterance_to_row,
+)
+
+_log = logging.getLogger(__name__)
+
+
+# ─── 模块加载时契约校验: CommitmentDraft ⊂ Commitment ─────────
+#
+# `_insert_commitments` 用 `Commitment(**draft.model_dump())` 组装. 前提:
+#   (1) CommitmentDraft 的所有字段都是 Commitment 的字段 (draft 是 subset)
+#   (2) Commitment 独有的字段 (只有 initial_state) 都有 default
+# 未来若 Commitment 加 required 无 default 字段, `Commitment(**dump)` 会 raise
+# ValidationError 且 traceback 指向 Pydantic 内部, debug 迂回. 本 assert 让契约
+# 违反在 module load 时 fail-fast (import mb_storage.sqlite_repo 就 crash), 而非
+# 在 insert_meeting 调用时 crash.
+def _assert_commitment_draft_contract() -> None:
+    draft_fields = set(CommitmentDraft.model_fields)
+    commitment_fields = set(Commitment.model_fields)
+    if not draft_fields <= commitment_fields:
+        raise AssertionError(
+            "CommitmentDraft 字段不是 Commitment 的子集: "
+            f"draft only = {draft_fields - commitment_fields}"
+        )
+    commitment_only = commitment_fields - draft_fields
+    for f in commitment_only:
+        info = Commitment.model_fields[f]
+        if info.is_required():
+            raise AssertionError(
+                f"Commitment.{f} 是 required 但 CommitmentDraft 缺, "
+                "`Commitment(**draft.model_dump())` 组装将 crash. "
+                f"修复: 给 Commitment.{f} 加 default 或加进 CommitmentDraft."
+            )
+
+
+_assert_commitment_draft_contract()
+
+__all__ = [
+    "DecisionAncestor",
+    "MeetingAlreadyExistsError",
+    "MeetingRecord",
+    "UtteranceSearchHit",
+    "get_commitments_by_meeting",
+    "get_decision_ancestors",
+    "get_decisions_by_meeting",
+    "get_meeting",
+    "get_utterances_by_meeting",
+    "insert_meeting",
+    "list_meetings",
+    "search_utterances",
+    "seq_from_utterance_id",
+]
+
+
+class MeetingAlreadyExistsError(Exception):
+    """幂等命中: `insert_meeting` 遇到已入库的 meeting_id.
+
+    不是错误, 是信号. 调用方 (Streamlit UI / evals runner) 应捕获后:
+    - UI: 提示"此转写已导入 (meeting_id=xxx), 跳过重复处理"
+    - evals: 跳过或走 UPSERT 路径 (下一 Task 落地)
+
+    未来若真正需要覆盖已有会议, 引入 `overwrite=True` 参数 + 显式 DELETE CASCADE.
+    """
+
+    def __init__(self, meeting_id: str) -> None:
+        super().__init__(f"meeting_id={meeting_id!r} 已入库, 幂等跳过")
+        self.meeting_id = meeting_id
+
+
+# ─── 小工具 ─────────────────────────────────────────────────────
+
+
+def seq_from_utterance_id(uid: str) -> int:
+    """从 utterance_id (格式 `{meeting_id:16hex}#{seq:5-10digits}`) 抽 seq int.
+
+    Task 22 review backlog 迁过来 (需 sqlite_repo 上下文才有价值). 若未来 utterance_id
+    格式变化 (如从 `#00042` 改成别的), **改这一处即可** —— caller 一律走本 helper.
+
+    **上界不 check**: `UTTERANCE_ID_PATTERN = r"^[a-f0-9]{16}#\\d{5,10}$"` 已限制
+    seq 是 5-10 位十进制 (max 9_999_999_999), 远小于 SQLite INTEGER 上界 (~9.2e18),
+    utterances.seq 不会溢出. 若手写测试数据绕过 pattern (11+ 位) 传给本 helper,
+    `int(tail)` 成功但插入 utterances.seq 溢出行为**未定义**.
+
+    Raises
+    ------
+    ValueError
+        uid 不符 `{prefix}#{digits}` 格式或 seq 非整数.
+    """
+    _, _, tail = uid.rpartition("#")
+    if not tail or not tail.isdigit():
+        raise ValueError(f"utterance_id 格式非法: {uid!r} (期望 `{{prefix}}#{{seq}}`)")
+    return int(tail)
+
+
+def _make_participant_id(meeting_id: str, seq: int) -> str:
+    """participant id 格式: `{meeting_id}#p#{seq:05d}`.
+
+    非公开 API: mb_shared.ids 无对应工厂 (W1 未预见 participants 表落地),
+    本文件内联生成. W2 后期若 Repository 层多处需要, 迁到 mb_shared.ids.
+    """
+    return f"{meeting_id}#p#{seq:05d}"
+
+
+# ─── module-private helpers ─────────────────────────────────────
+
+
+def _meeting_exists(conn: sqlite3.Connection, meeting_id: str) -> bool:
+    """SELECT-first 幂等检查."""
+    row = conn.execute("SELECT 1 FROM meetings WHERE id = ?", (meeting_id,)).fetchone()
+    return row is not None
+
+
+def _ensure_project(conn: sqlite3.Connection, project_id: str | None) -> None:
+    """若 project_id 非 None 且未入库, 建一个默认 name 的 project 行.
+
+    project_id=None 时跳过 (meetings.project_id 可空).
+    幂等: `INSERT OR IGNORE` (id PRIMARY KEY 兜住重复).
+    """
+    if project_id is None:
+        return
+    conn.execute(
+        "INSERT OR IGNORE INTO projects (id, name) VALUES (?, ?)",
+        (project_id, project_id),  # W2 默认 name = id, W6 UI 允许改名
+    )
+
+
+def _insert_meeting_row(
+    conn: sqlite3.Connection,
+    output: PipelineOutput,
+    project_id: str | None,
+) -> None:
+    """从 PipelineOutput 里的 raw / extraction.pass1 提取 meeting 元信息插入 meetings 表.
+
+    - `title`: 直接用 pass1.title (Pass1Result.title `min_length=1` 保证非空, 无需
+      fallback; Pipeline 层若走 placeholder pass1 会写 "未知会议" 字样).
+    - `started_at`: raw.meta.started_at (Pydantic AwareDatetime → ISO ms).
+    - `source`: raw.source.platform (adapter 标识).
+    - `raw_path`: raw.source.raw_payload_ref (原文落盘路径, 通常 None).
+    """
+    raw = output.raw
+    ext = output.extraction
+
+    started_at_sql = (
+        dt_to_sql(raw.meta.started_at) if raw.meta.started_at is not None else None
+    )
+
+    conn.execute(
+        "INSERT INTO meetings (id, project_id, title, started_at, source, raw_path, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (
+            raw.meeting_id,
+            project_id,
+            ext.pass1.title,  # Pass1Result.title min_length=1, 无需 fallback
+            started_at_sql,
+            raw.source.platform,
+            raw.source.raw_payload_ref,
+            "ingested",
+        ),
+    )
+
+
+def _insert_participants(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+    speaker_names: set[str],
+) -> dict[str, str]:
+    """为每个不同 display_name 建一行 participant, 返回 {display_name → participant_id}.
+
+    - unknown speaker (name == "unknown") 不建行 (对应 DDL utterances.speaker_id
+      nullable + SET NULL 契约, mapper 层已支持 speaker_id=None).
+    - 若同一 meeting 内 display_name 重复 (常见: SRT 里同一说话人多次发言), 只建
+      一行, map 里指向同一 participant_id.
+
+    **不可重入**: caller 保证单 meeting 单次调用. 若同一 meeting 内二次调, 会因
+    `participants.id` PK 冲突 raise. 若未来需要 backfill 补 speaker, 改用
+    `INSERT OR IGNORE` + SELECT 反查 (那时改名为 `_upsert_participants`).
+
+    **排序策略**: sorted() 走 Unicode codepoint 序, 仅保证同一 meeting 重复入库时
+    id 分配一致 (幂等辅助). **不适合作 UI 展示顺序** —— UI 应
+    `ORDER BY display_name COLLATE NOCASE` 或按首次发言时间 (utterances.seq MIN) 排序.
+    """
+    result: dict[str, str] = {}
+    seq = 1
+    for name in sorted(speaker_names):  # sorted 保证 participant_id 分配可复现
+        if name == "unknown":
+            continue
+        pid = _make_participant_id(meeting_id, seq)
+        conn.execute(
+            "INSERT INTO participants (id, meeting_id, display_name, unified_person_id) "
+            "VALUES (?, ?, ?, ?)",
+            (pid, meeting_id, name, None),
+        )
+        result[name] = pid
+        seq += 1
+    return result
+
+
+def _insert_utterances_batch(
+    conn: sqlite3.Connection,
+    output: PipelineOutput,
+    participants_map: dict[str, str],
+) -> None:
+    """批量 INSERT utterances + 同步 FTS5.
+
+    - `speaker_id`: 从 participants_map 反查 speaker.display_name; unknown → None
+    - `seq`: 从 utterance_id 后缀 parse (通过 `seq_from_utterance_id`)
+    - FTS5 sync: 每条 utterance INSERT 后, 用 rowid 从 utterances 表反查后 INSERT
+      到 utterances_fts. 用 `executemany` 一次性 batch.
+    """
+    raw = output.raw
+    rows = []
+    for u in raw.utterances:
+        speaker_id = participants_map.get(u.speaker.display_name)  # 未命中即 None (unknown)
+        row = utterance_to_row(
+            u,
+            meeting_id=raw.meeting_id,
+            speaker_id=speaker_id,
+            seq=seq_from_utterance_id(u.utterance_id),
+        )
+        rows.append(row)
+
+    conn.executemany(
+        "INSERT INTO utterances (id, meeting_id, speaker_id, start_ts, end_ts, text, seq) "
+        "VALUES (:id, :meeting_id, :speaker_id, :start_ts, :end_ts, :text, :seq)",
+        rows,
+    )
+
+    # FTS5 sync: 每条 utterance 一条 fts 行. 用 utterance.id 反查 rowid.
+    # 单次 SELECT + INSERT 是 O(N * log N); 批量方案 (下方注释) 更快但依赖 SQLite 3.34+ 语法.
+    conn.execute(
+        "INSERT INTO utterances_fts (rowid, text) "
+        "SELECT rowid, text FROM utterances WHERE meeting_id = ?",
+        (raw.meeting_id,),
+    )
+
+
+def _insert_decisions(
+    conn: sqlite3.Connection,
+    output: PipelineOutput,
+) -> None:
+    """批量 INSERT decisions (走 mapper). W1 Pass2 输出 Decision 列表直接落库."""
+    meeting_id = output.raw.meeting_id
+    decisions = output.extraction.pass2.decisions
+    if not decisions:
+        return
+    rows = [decision_to_row(d, meeting_id=meeting_id) for d in decisions]
+    conn.executemany(
+        "INSERT INTO decisions "
+        "(id, meeting_id, content, decision_type, confidence, made_by, "
+        " supporting_utterance_ids, quote, parent_decision_id) "
+        "VALUES (:id, :meeting_id, :content, :decision_type, :confidence, "
+        " :made_by, :supporting_utterance_ids, :quote, :parent_decision_id)",
+        rows,
+    )
+
+
+def _resolve_or_create_owner(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+    owner_name: str,
+    participants_map: dict[str, str],
+) -> str | None:
+    """从 participants_map 找 owner, 未命中且非 "unknown" 则新建一行 participant.
+
+    这解决架构漂移: `Commitment.owner` 是 LLM 归纳出的名字, 可能与 utterance 里的
+    speaker.display_name 一致 (map 命中), 也可能是 LLM 归并出的规范化名字 (如
+    "张三" 而 speaker 里是 "张三 (研发)"). 后者情况下 map 未命中, 本函数补一行
+    participant, 保证 commitments.owner_participant_id FK 有效.
+
+    **单条 INSERT 而非 executemany**: 与 `_insert_participants` 的批量风格不一致
+    是有意的 —— owner 补建是逐 commitment 的 lazy resolve, 与 W6 CommitmentTracker
+    的 `unified_person_id` 补齐逻辑并列 (跨会议实体消解也会 lazy 补). W2 每场会议
+    通常 1-5 个新 owner, 单条 INSERT 无性能压力.
+
+    Returns
+    -------
+    participant_id, 或 None (若 owner_name == "unknown").
+    """
+    if owner_name == "unknown":
+        return None
+    if owner_name in participants_map:
+        return participants_map[owner_name]
+    # LLM-generated owner name not seen among speakers; create new participant.
+    seq = len(participants_map) + 1
+    pid = _make_participant_id(meeting_id, seq)
+    conn.execute(
+        "INSERT INTO participants (id, meeting_id, display_name, unified_person_id) "
+        "VALUES (?, ?, ?, ?)",
+        (pid, meeting_id, owner_name, None),
+    )
+    participants_map[owner_name] = pid
+    return pid
+
+
+def _insert_commitments(
+    conn: sqlite3.Connection,
+    output: PipelineOutput,
+    participants_map: dict[str, str],
+) -> None:
+    """批量 INSERT commitments (走 mapper).
+
+    - `Pass2Result.commitments` 是 `list[CommitmentDraft]` (Pipeline 层保留 draft 语义),
+      落库前需组装 Commitment (`Commitment(**draft.model_dump())`, `initial_state='PENDING'`
+      自动填入 default).
+    - `current_state` 首次入库固定 'PENDING' (架构 §5.5 line 693 唯一合法初始值).
+    - `owner_participant_id` 通过 `_resolve_or_create_owner` 反查/新建.
+    """
+    meeting_id = output.raw.meeting_id
+    drafts: list[CommitmentDraft] = output.extraction.pass2.commitments
+    if not drafts:
+        return
+
+    rows = []
+    for draft in drafts:
+        c = Commitment(**draft.model_dump())  # initial_state="PENDING" via default
+        owner_pid = _resolve_or_create_owner(conn, meeting_id, c.owner, participants_map)
+        # mapper owner 保护: pid=None 且 owner!='unknown' 会 raise. 我们已在
+        # `_resolve_or_create_owner` 里为非-unknown owner 保证建了 participant,
+        # 所以 pid 只在 owner=='unknown' 时为 None, mapper 允许.
+        row = commitment_to_row(
+            c,
+            meeting_id=meeting_id,
+            owner_participant_id=owner_pid,
+            current_state="PENDING",
+        )
+        rows.append(row)
+
+    conn.executemany(
+        "INSERT INTO commitments "
+        "(id, meeting_id, owner_participant_id, content, due_date, current_state, "
+        " confidence, quote, supporting_utterance_ids, source_utterance_id) "
+        "VALUES (:id, :meeting_id, :owner_participant_id, :content, :due_date, :current_state, "
+        " :confidence, :quote, :supporting_utterance_ids, :source_utterance_id)",
+        rows,
+    )
+
+
+# ─── 顶层入口 ───────────────────────────────────────────────────
+
+
+# insert_meeting 的 6 阶段名称, 与函数体的 6 步保持一致.
+# W4 progress_callback anchor: 若加 progress_callback(stage_name, done/total), 遍历本
+# 常量驱动 (改 insert_meeting 体为 for-loop over dispatch table). 目前是文档锚点,
+# unused-var 静态检查会命中, 但 __all__ 未导出, 不对外暴露.
+_INSERT_STAGE_ORDER: Final[tuple[str, ...]] = (
+    "project",
+    "meeting",
+    "participants",
+    "utterances",
+    "decisions",
+    "commitments",
+)
+
+
+def insert_meeting(
+    conn: sqlite3.Connection,
+    output: PipelineOutput,
+    *,
+    project_id: str | None = None,
+) -> None:
+    """单事务写入完整 PipelineOutput 到 SQLite 主库.
+
+    幂等: 若 `meeting_id` 已入库, raise `MeetingAlreadyExistsError` (调用方决定 skip
+    还是走 UPSERT 路径 —— 下一 Task 提供).
+
+    数据流 (6 阶段):
+        1. `_ensure_project(conn, project_id)` — project_id=None 时跳过
+        2. `_insert_meeting_row` — meetings 表一行
+        3. `_insert_participants` — 从所有 speaker.display_name 集合建 participants
+        4. `_insert_utterances_batch` — utterances + FTS5 sync
+        5. `_insert_decisions` — 走 mapper.decision_to_row
+        6. `_insert_commitments` — CommitmentDraft → Commitment 组装 + mapper.commitment_to_row
+
+    Parameters
+    ----------
+    conn
+        已经 `apply_pragmas` + `initialize_schema` 的 sqlite3.Connection
+        (由 `mb_storage.schema.open_database` 保证).
+    output
+        `mb_core.pipeline.run_pipeline` 的返回值.
+    project_id
+        可选, 属主项目 id. None 表示会议不归属项目 (架构允许, W6 项目消解补 backfill).
+        **空字符串 "" 被拒**: 避免 Streamlit `st.text_input` 默认值透传建立
+        `projects(id="", name="")` 幽灵记录. 若无项目请传 None.
+
+    Raises
+    ------
+    MeetingAlreadyExistsError
+        `meeting_id` 已入库 (幂等信号, 非错误). **多进程 race**: 两个进程同时对
+        同一 meeting_id 走本函数, SELECT-first check 会都返回 False, 第二个 writer
+        在 INSERT meetings 时遇 PK 冲突; 本函数把这种 IntegrityError catch 后**改抛
+        MeetingAlreadyExistsError**, 语义与单进程幂等一致.
+    ValueError
+        `project_id` 是空字符串.
+    sqlite3.IntegrityError
+        CHECK 约束或 FK 违反 (例如 mapper 生成非法 current_state, 或 utterance
+        speaker_id 引用不存在的 participant). 事务已 rollback.
+    sqlite3.Error
+        其他 SQLite 层错误. 事务已 rollback.
+
+    Notes
+    -----
+    - **Thread-safety**: 本函数不加锁. `schema.open_database(check_same_thread=False)`
+      允许跨线程访问 conn, Streamlit 若用 `st.cache_resource` 缓存共享 conn +
+      多 tab 并发上传, **必须** 外部用 `threading.Lock` 串行化 (或 Repository 层内建),
+      否则两个 BEGIN/COMMIT 交错会破坏事务原子性 (SQLITE_BUSY 或部分数据丢失).
+    - 顶层 `try/except: rollback; raise` 保证任一子步骤失败都无孤儿数据.
+    - **Future Chroma saga hook**: 架构 §4.4 line 331-337 完整 saga 需 SQLite 事务 +
+      Chroma add staging + rename. 本函数只做 SQLite 段. W3+ 集成方式**预定为**
+      kwarg 扩参 (`chroma_repo=None`), 保持 backwards-compat; 现有 caller (Streamlit
+      UI / evals runner) 无需 preempt 改写.
+    - **契约假设**: `Commitment(**draft.model_dump())` 依赖 `CommitmentDraft.model_fields
+      ⊂ Commitment.model_fields` 且新增字段皆有 default. 见文件顶
+      `_assert_commitment_draft_contract` 模块加载时校验.
+    """
+    if project_id is not None and not project_id.strip():
+        raise ValueError("project_id 不能为空字符串, 若无项目请传 None")
+
+    meeting_id = output.raw.meeting_id
+
+    if _meeting_exists(conn, meeting_id):
+        raise MeetingAlreadyExistsError(meeting_id)
+
+    speaker_names = {u.speaker.display_name for u in output.raw.utterances}
+    _log.info(
+        "sqlite_repo.insert_meeting.start meeting_id=%s utterances=%d speakers=%d "
+        "decisions=%d commitments=%d",
+        meeting_id,
+        len(output.raw.utterances),
+        len(speaker_names),
+        len(output.extraction.pass2.decisions),
+        len(output.extraction.pass2.commitments),
+    )
+
+    try:
+        conn.execute("BEGIN")
+        _ensure_project(conn, project_id)
+        _insert_meeting_row(conn, output, project_id)
+        participants_map = _insert_participants(conn, meeting_id, speaker_names)
+        _insert_utterances_batch(conn, output, participants_map)
+        _insert_decisions(conn, output)
+        _insert_commitments(conn, output, participants_map)
+        conn.commit()
+    except sqlite3.IntegrityError as exc:
+        conn.rollback()
+        # 多进程 race: 第二个 writer 的 meetings.id INSERT 会触发 UNIQUE 冲突.
+        # 若 rollback 后 meeting 确实存在, 改抛 MeetingAlreadyExistsError 保持契约.
+        # 用 error type name 记 log (不 exc_info 避免 traceback 里 SQL 参数 PII 泄露).
+        if _meeting_exists(conn, meeting_id):
+            _log.info(
+                "sqlite_repo.insert_meeting.race_hit meeting_id=%s error=%s",
+                meeting_id, type(exc).__name__,
+            )
+            raise MeetingAlreadyExistsError(meeting_id) from exc
+        _log.error(
+            "sqlite_repo.insert_meeting.rollback meeting_id=%s error=%s",
+            meeting_id, type(exc).__name__,
+        )
+        raise
+    except Exception as exc:
+        conn.rollback()
+        _log.error(
+            "sqlite_repo.insert_meeting.rollback meeting_id=%s error=%s",
+            meeting_id, type(exc).__name__,
+        )
+        raise
+
+    _log.info("sqlite_repo.insert_meeting.done meeting_id=%s", meeting_id)
+
+
+
+# ─── Task 24: 只读返回类型 ─────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class MeetingRecord:
+    """meetings 表的轻量只读投影.
+
+    不复刻一个新的 Pydantic domain model: `MeetingExtraction` 是 LLM 分析结果,
+    `RawTranscript` 是摄入结果, 二者都不等价于数据库 meetings 行. 本类型只承载
+    Meeting 列表/详情页需要的持久化元数据.
+    """
+
+    id: str
+    project_id: str | None
+    title: str | None
+    started_at: datetime | None
+    source: str | None
+    raw_path: str | None
+    status: str
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class UtteranceSearchHit:
+    """FTS5 命中的一条 utterance + 排序/展示元数据.
+
+    `bm25_score` 使用 SQLite FTS5 `bm25()` 原始值: **越小越相关** (常见值为负数),
+    不归一化到 0-1. W3 HybridRetriever 做 RRF 前负责按升序 rank.
+    """
+
+    utterance: Utterance
+    meeting_id: str
+    meeting_title: str | None
+    seq: int
+    bm25_score: float
+
+
+@dataclass(frozen=True, slots=True)
+class DecisionAncestor:
+    """决策祖先 + 与起点的距离; depth=1 是直接 parent, 2 是 grandparent."""
+
+    decision: Decision
+    depth: int
+
+
+# ─── Task 24: 查询 helpers ──────────────────────────────────────
+
+
+_MAX_QUERY_LIMIT: Final[int] = 500
+_MAX_FTS_QUERY_CHARS: Final[int] = 1_000
+_MAX_DECISION_ANCESTOR_DEPTH: Final[int] = 100
+_SQLITE_INT64_MAX: Final[int] = (1 << 63) - 1
+
+
+def _validate_int(name: str, value: object, *, minimum: int, maximum: int) -> int:
+    """严格校验整数参数; bool 是 int 子类, 必须显式拒绝."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} 必须是 int (不接受 bool), 收到 {type(value).__name__}")
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} 必须在 {minimum}..{maximum}, 收到 {value}")
+    return value
+
+
+def _validate_page(*, limit: int, offset: int = 0) -> None:
+    """统一分页参数契约; SQLite `LIMIT -1` 有特殊含义, 必须前置拒绝."""
+    _validate_int("limit", limit, minimum=1, maximum=_MAX_QUERY_LIMIT)
+    _validate_int("offset", offset, minimum=0, maximum=_SQLITE_INT64_MAX)
+
+
+def _execute_rows(
+    conn: sqlite3.Connection,
+    sql: str,
+    params: tuple[object, ...] = (),
+) -> list[sqlite3.Row]:
+    """执行只读查询并强制局部 cursor 返回 sqlite3.Row.
+
+    不修改 `conn.row_factory`: 普通 `sqlite3.connect()` 默认返回 tuple, 而本模块
+    mapper 依赖命名列. cursor-local row_factory 让所有公开查询兼容两种 connection
+    来源, 也不影响调用方后续 cursor.
+    """
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    try:
+        return cursor.execute(sql, params).fetchall()
+    finally:
+        cursor.close()
+
+
+def _execute_row(
+    conn: sqlite3.Connection,
+    sql: str,
+    params: tuple[object, ...] = (),
+) -> sqlite3.Row | None:
+    """`_execute_rows` 的单行版本; 不存在返回 None."""
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    try:
+        return cursor.execute(sql, params).fetchone()
+    finally:
+        cursor.close()
+
+
+def _row_to_meeting(row: sqlite3.Row) -> MeetingRecord:
+    """meetings sqlite3.Row → MeetingRecord; SQL 时间列统一经 mapper 解析."""
+    started_at_raw = row["started_at"]
+    return MeetingRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        title=row["title"],
+        started_at=sql_to_dt(started_at_raw) if started_at_raw else None,
+        source=row["source"],
+        raw_path=row["raw_path"],
+        status=row["status"],
+        created_at=sql_to_dt(row["created_at"]),
+    )
+
+
+# ─── Task 24: Meeting 查询 ──────────────────────────────────────
+
+
+def get_meeting(conn: sqlite3.Connection, meeting_id: str) -> MeetingRecord | None:
+    """按 PK 读取一场会议; 不存在返回 None.
+
+    只读: 不 commit/rollback, 不改变 connection 生命周期.
+    """
+    row = _execute_row(
+        conn,
+        "SELECT id, project_id, title, started_at, source, raw_path, status, created_at "
+        "FROM meetings WHERE id = ?",
+        (meeting_id,),
+    )
+    return _row_to_meeting(row) if row is not None else None
+
+
+def list_meetings(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[MeetingRecord]:
+    """按时间倒序列出会议, 可按 project_id 精确过滤.
+
+    `project_id=None` 表示**不过滤** (不是只查 project_id IS NULL). 无项目会议的
+    专项筛选若 UI 需要, 后续加 `unassigned_only=True` 显式参数, 不复用 None 双重语义.
+
+    排序: `COALESCE(started_at, created_at) DESC, id DESC` 保证同时间稳定分页.
+    """
+    _validate_page(limit=limit, offset=offset)
+    columns = "id, project_id, title, started_at, source, raw_path, status, created_at"
+    if project_id is None:
+        rows = _execute_rows(
+            conn,
+            f"SELECT {columns} FROM meetings "  # noqa: S608 -- columns 是编译期常量
+            "ORDER BY julianday(COALESCE(started_at, created_at)) DESC, id DESC "
+            "LIMIT ? OFFSET ?",
+            (limit, offset),
+        )
+    else:
+        rows = _execute_rows(
+            conn,
+            f"SELECT {columns} FROM meetings WHERE project_id = ? "  # noqa: S608
+            "ORDER BY julianday(COALESCE(started_at, created_at)) DESC, id DESC "
+            "LIMIT ? OFFSET ?",
+            (project_id, limit, offset),
+        )
+    return [_row_to_meeting(row) for row in rows]
+
+
+# ─── Task 24: 按会议 hydrate ────────────────────────────────────
+
+
+def get_utterances_by_meeting(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+) -> list[Utterance]:
+    """读取会议的全部 utterances, 按 seq 升序并 JOIN speaker display_name.
+
+    `speaker_id=NULL` 或 participant 被删后 SET NULL 时, mapper 返回
+    `SpeakerInfo(display_name="unknown", confidence=0.0)`; 三种 NULL 语义见
+    mappers.py 顶部契约.
+    """
+    rows = _execute_rows(
+        conn,
+        "SELECT u.*, p.display_name AS speaker_display_name "
+        "FROM utterances AS u "
+        "LEFT JOIN participants AS p ON p.id = u.speaker_id "
+        "WHERE u.meeting_id = ? ORDER BY u.seq ASC, u.id ASC",
+        (meeting_id,),
+    )
+    return [
+        row_to_utterance(row, speaker_display_name=row["speaker_display_name"])
+        for row in rows
+    ]
+
+
+def get_decisions_by_meeting(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+) -> list[Decision]:
+    """读取会议决策, 以 created_at/id 稳定升序, 经 mapper 双向 hydrate."""
+    rows = _execute_rows(
+        conn,
+        "SELECT * FROM decisions WHERE meeting_id = ? ORDER BY created_at ASC, id ASC",
+        (meeting_id,),
+    )
+    return [row_to_decision(row) for row in rows]
+
+
+def get_commitments_by_meeting(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+) -> list[CommitmentWithState]:
+    """读取会议承诺 + 当前状态, JOIN owner display_name.
+
+    返回 `CommitmentWithState` 而非只返 Commitment: Pydantic Commitment.initial_state
+    固定为 PENDING, SQL `current_state` 才是追踪后的当前状态.
+    """
+    rows = _execute_rows(
+        conn,
+        "SELECT c.*, p.display_name AS owner_display_name "
+        "FROM commitments AS c "
+        "LEFT JOIN participants AS p ON p.id = c.owner_participant_id "
+        "WHERE c.meeting_id = ? ORDER BY c.created_at ASC, c.id ASC",
+        (meeting_id,),
+    )
+    return [row_to_commitment(row) for row in rows]
+
+
+# ─── Task 24: FTS5 查询 ─────────────────────────────────────────
+
+
+def search_utterances(
+    conn: sqlite3.Connection,
+    query: str,
+    *,
+    meeting_id: str | None = None,
+    limit: int = 20,
+) -> list[UtteranceSearchHit]:
+    """用 SQLite FTS5 搜索 utterance 文本, 按 BM25 相关度升序.
+
+    Parameters
+    ----------
+    query
+        **FTS5 MATCH 查询语法**, 非自动转义的普通文本. 允许 `API AND migration`、
+        `"exact phrase"`、`prefix*`. 空/纯空白 query 前置 ValueError; 非法 MATCH
+        语法由 SQLite 抛 `sqlite3.OperationalError`, caller (UI) 负责转友好提示.
+        参数使用 `?` bind, 不存在 SQL injection.
+    meeting_id
+        None 表示跨会议搜索; 非 None 时仅限指定会议.
+    limit
+        1..500, 默认 20.
+
+    Returns
+    -------
+    `UtteranceSearchHit` 列表; bm25_score **越小越相关**. 同分时 meeting_id/seq
+    稳定排序. FTS5 `unicode61` 对 CJK 连续文本分词有限, 见 schema.py 已知边界.
+    """
+    _validate_page(limit=limit)
+    if not query.strip():
+        raise ValueError("FTS5 query 不能为空或纯空白")
+    if len(query) > _MAX_FTS_QUERY_CHARS:
+        raise ValueError(
+            f"FTS5 query 最长 {_MAX_FTS_QUERY_CHARS} 字符, 收到 {len(query)}. "
+            "过长/复杂 MATCH 表达式会长期占用共享 SQLite connection"
+        )
+
+    where_meeting = "" if meeting_id is None else " AND u.meeting_id = ?"
+    sql = (
+        "SELECT u.*, p.display_name AS speaker_display_name, "
+        "m.title AS meeting_title, bm25(utterances_fts) AS bm25_score "
+        "FROM utterances_fts "
+        "JOIN utterances AS u ON u.rowid = utterances_fts.rowid "
+        "JOIN meetings AS m ON m.id = u.meeting_id "
+        "LEFT JOIN participants AS p ON p.id = u.speaker_id "
+        "WHERE utterances_fts MATCH ?"
+        f"{where_meeting} "
+        "ORDER BY bm25_score ASC, u.meeting_id ASC, u.seq ASC, u.id ASC LIMIT ?"
+    )
+    params: tuple[object, ...]
+    if meeting_id is None:
+        params = (query, limit)
+    else:
+        params = (query, meeting_id, limit)
+    rows = _execute_rows(conn, sql, params)
+
+    return [
+        UtteranceSearchHit(
+            utterance=row_to_utterance(
+                row,
+                speaker_display_name=row["speaker_display_name"],
+            ),
+            meeting_id=row["meeting_id"],
+            meeting_title=row["meeting_title"],
+            seq=row["seq"],
+            bm25_score=float(row["bm25_score"]),
+        )
+        for row in rows
+    ]
+
+
+# ─── Task 24: 决策祖先递归 CTE ──────────────────────────────────
+
+
+def get_decision_ancestors(
+    conn: sqlite3.Connection,
+    decision_id: str,
+    *,
+    max_depth: int = _MAX_DECISION_ANCESTOR_DEPTH,
+) -> list[DecisionAncestor]:
+    """按最近父决策 → 最远祖先顺序返回决策链 (架构 §4.5.4).
+
+    - 起点本身**不**包含在返回值; direct parent depth=1.
+    - decision_id 不存在或无 parent → `[]`.
+    - DDL CHECK 只防 self-loop, 无法防 A→B→A 长环. recursive CTE 用 `path`
+      (`|id|`) 防环, 同时 `max_depth` 硬限 1..1000 避免损坏库消耗无限 CPU.
+    - Pydantic hydrate 仍会验证每个 DecisionId pattern; DB 手写脏数据 fail-fast.
+    """
+    _validate_int("max_depth", max_depth, minimum=1, maximum=1000)
+
+    rows = _execute_rows(
+        conn,
+        """
+        WITH RECURSIVE ancestors(id, depth, path) AS (
+            SELECT id, 0, '|' || id || '|'
+            FROM decisions
+            WHERE id = ?
+
+            UNION ALL
+
+            SELECT parent.id, child.depth + 1, child.path || parent.id || '|'
+            FROM ancestors AS child
+            JOIN decisions AS current ON current.id = child.id
+            JOIN decisions AS parent ON parent.id = current.parent_decision_id
+            WHERE child.depth < ?
+              AND instr(child.path, '|' || parent.id || '|') = 0
+        )
+        SELECT d.*, a.depth AS ancestor_depth
+        FROM ancestors AS a
+        JOIN decisions AS d ON d.id = a.id
+        WHERE a.depth > 0
+        ORDER BY a.depth ASC
+        """,
+        (decision_id, max_depth),
+    )
+    return [
+        DecisionAncestor(decision=row_to_decision(row), depth=row["ancestor_depth"])
+        for row in rows
+    ]
