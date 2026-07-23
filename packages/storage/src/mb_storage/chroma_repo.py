@@ -54,6 +54,7 @@ __all__ = [
     "ChunkFilter",
     "ChunkMetadata",
     "DenseChunkHit",
+    "PreparedChunkUpsert",
     "StoredChunk",
     "close_chroma_repo",
     "count_chunks",
@@ -62,8 +63,11 @@ __all__ = [
     "get_chunk_ids",
     "get_chunks",
     "open_chroma_repo",
+    "preflight_upsert_chunks",
+    "prepare_chunk_upsert",
     "query_chunks",
     "upsert_chunks",
+    "upsert_prepared_chunks",
 ]
 
 
@@ -620,28 +624,40 @@ def close_chroma_repo(repo: ChromaRepo) -> None:
     repo._client.close()
 
 
-def upsert_chunks(
-    repo: ChromaRepo,
+@dataclass(frozen=True, slots=True)
+class PreparedChunkUpsert:
+    """完整预校验后的不可变 Chroma request；可跨 SQLite commit 安全复用。"""
+
+    meeting_id: str
+    chunk_ids: tuple[str, ...]
+    embeddings: tuple[tuple[float, ...], ...]
+    metadatas: tuple[Metadata, ...]
+    documents: tuple[str, ...]
+
+
+def prepare_chunk_upsert(
     output: PipelineOutput,
     *,
     embeddings: Mapping[str, Iterable[float]],
     embedder_version: str,
     project_id: str | None = None,
-) -> int:
-    """校验并 upsert PipelineOutput 的全部 L1/L2 chunks，返回写入条数。
-
-    所有应用层验证在第一次 Chroma 写前完成。若后续某批 Chroma 调用失败，先前批次可能
-    已写入；本函数不自行补偿，Task 27/28 负责跨批/跨库存储恢复。
-    """
+) -> PreparedChunkUpsert:
+    """在任何 store side effect 前冻结并校验完整 upsert request。"""
     version = _require_nonblank("embedder_version", embedder_version)
     project_storage = _project_to_storage(project_id)
     chunks = _validate_chunks(output)
     if not chunks:
         if embeddings:
             raise ValueError("chunks 为空时 embeddings 也必须为空")
-        return 0
+        return PreparedChunkUpsert(
+            meeting_id=output.raw.meeting_id,
+            chunk_ids=(),
+            embeddings=(),
+            metadatas=(),
+            documents=(),
+        )
 
-    chunk_ids = [chunk.chunk_id for chunk in chunks]
+    chunk_ids = tuple(chunk.chunk_id for chunk in chunks)
     expected_ids = set(chunk_ids)
     actual_ids = set(embeddings.keys())
     missing = expected_ids - actual_ids
@@ -685,27 +701,84 @@ def upsert_chunks(
         )
         for chunk in chunks
     ]
-    documents = [chunk.text for chunk in chunks]
+    return PreparedChunkUpsert(
+        meeting_id=output.raw.meeting_id,
+        chunk_ids=chunk_ids,
+        embeddings=tuple(tuple(v) for v in normalized_embeddings),
+        metadatas=tuple(metadatas),
+        documents=tuple(chunk.text for chunk in chunks),
+    )
 
+
+def preflight_upsert_chunks(
+    output: PipelineOutput,
+    *,
+    embeddings: Mapping[str, Iterable[float]],
+    embedder_version: str,
+    project_id: str | None = None,
+) -> tuple[str, ...]:
+    """Saga 在 SQLite commit 前调用的无副作用简化校验，仅返回 chunk IDs。"""
+    return prepare_chunk_upsert(
+        output,
+        embeddings=embeddings,
+        embedder_version=embedder_version,
+        project_id=project_id,
+    ).chunk_ids
+
+
+def _upsert_prepared(repo: ChromaRepo, prepared: PreparedChunkUpsert) -> int:
+    """Write one immutable prepared request without re-reading caller-owned PipelineOutput."""
+    if not prepared.chunk_ids:
+        return 0
     _log.info(
         "chroma.upsert_chunks.start meeting_id=%s chunks=%d",
-        output.raw.meeting_id,
-        len(chunks),
+        prepared.meeting_id,
+        len(prepared.chunk_ids),
     )
-    for start in range(0, len(chunks), _UPSERT_BATCH_SIZE):
+    for start in range(0, len(prepared.chunk_ids), _UPSERT_BATCH_SIZE):
         stop = start + _UPSERT_BATCH_SIZE
         repo._collection.upsert(
-            ids=chunk_ids[start:stop],
-            embeddings=cast(PyEmbeddings, normalized_embeddings[start:stop]),
-            metadatas=metadatas[start:stop],
-            documents=documents[start:stop],
+            ids=list(prepared.chunk_ids[start:stop]),
+            embeddings=cast(
+                PyEmbeddings,
+                [list(vector) for vector in prepared.embeddings[start:stop]],
+            ),
+            metadatas=list(prepared.metadatas[start:stop]),
+            documents=list(prepared.documents[start:stop]),
         )
     _log.info(
         "chroma.upsert_chunks.done meeting_id=%s chunks=%d",
-        output.raw.meeting_id,
-        len(chunks),
+        prepared.meeting_id,
+        len(prepared.chunk_ids),
     )
-    return len(chunks)
+    return len(prepared.chunk_ids)
+
+
+def upsert_prepared_chunks(repo: ChromaRepo, prepared: PreparedChunkUpsert) -> int:
+    """写入已冻结的 PreparedChunkUpsert，不重新读取 PipelineOutput。"""
+    return _upsert_prepared(repo, prepared)
+
+
+def upsert_chunks(
+    repo: ChromaRepo,
+    output: PipelineOutput,
+    *,
+    embeddings: Mapping[str, Iterable[float]],
+    embedder_version: str,
+    project_id: str | None = None,
+) -> int:
+    """校验并 upsert PipelineOutput 的全部 L1/L2 chunks，返回写入条数。
+
+    所有应用层验证在第一次 Chroma 写前完成。若后续某批 Chroma 调用失败，先前批次可能
+    已写入；本函数不自行补偿，Task 27/28 负责跨批/跨库存储恢复。
+    """
+    prepared = prepare_chunk_upsert(
+        output,
+        embeddings=embeddings,
+        embedder_version=embedder_version,
+        project_id=project_id,
+    )
+    return _upsert_prepared(repo, prepared)
 
 
 def query_chunks(

@@ -177,6 +177,8 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
         started_at  TEXT,
         source      TEXT,
         raw_path    TEXT,
+        -- Task 27 durable ingest state: ingested | ready | failed.
+        -- Runtime validation/CAS lives in sqlite_repo; no CHECK is added without a migration path.
         status      TEXT NOT NULL DEFAULT 'ingested',
         created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         FOREIGN KEY (project_id) REFERENCES projects(id)
