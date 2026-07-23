@@ -7,7 +7,7 @@ import streamlit as st
 from apps.web.services import ResourceContext, get_meeting_detail
 
 
-def _page() -> None:
+def main() -> None:
     st.title("📄 会议详情")
     st.caption("从 SQLite 读取的已持久化数据")
 
@@ -56,4 +56,5 @@ def _page() -> None:
                 )
 
 
-_page()
+if __name__ == "__main__":
+    main()

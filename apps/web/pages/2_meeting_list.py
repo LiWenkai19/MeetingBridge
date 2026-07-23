@@ -7,7 +7,7 @@ import streamlit as st
 from apps.web.services import ResourceContext, list_ready_meetings
 
 
-def _page() -> None:
+def main() -> None:
     st.title("📋 会议列表")
     st.caption("已成功导入并持久化的会议")
 
@@ -31,4 +31,5 @@ def _page() -> None:
             )
 
 
-_page()
+if __name__ == "__main__":
+    main()

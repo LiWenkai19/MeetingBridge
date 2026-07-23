@@ -32,7 +32,7 @@ def _require_privacy(ctx: ResourceContext) -> bool:
     return False
 
 
-def _page() -> None:
+def main() -> None:
     st.title("📥 导入会议")
     st.caption("粘贴转写文本或上传文件 → 走 Pipeline → 持久化到本地 SQLite 和 Chroma 索引")
 
@@ -133,4 +133,5 @@ def _page() -> None:
                 )
 
 
-_page()
+if __name__ == "__main__":
+    main()
