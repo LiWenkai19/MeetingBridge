@@ -5,7 +5,7 @@
 >
 > **8 周 Web Demo**,粘贴/上传模拟,不对接真实会议 SDK。
 
-**当前进度**: W1 (Task 0-20) 全部完成 —— 骨架 + Ingest + Chunker + Pipeline(Pass1/2/4)+ 冒烟测试 5/5 通过。
+**当前进度**: W1–W3 (Task 0-30) 全部完成 — 骨架 + Ingest + Chunker + Pipeline (Pass1/2/4) + Storage (SQLite+Chroma+Saga) + Retrieval (Hybrid) + Web (多页面) · 91 test 全绿。
 
 ---
 
@@ -22,7 +22,9 @@
 **关键设计**:
 - LLM 唯一入口 `LLMClient`(基于 openai SDK + DeepSeek `base_url`),配 tenacity 重试 + Pydantic 反哺重试
 - 多层兜底:Pass1 低置信 → to_l2_chunks / 独白 → fallback_hard_split / Pass4 失败 → placeholder;**Pipeline 永不 crash**
-- `blake3(canonical)` 生成 meeting_id,**幂等**:同一转写两次跑 meeting_id 一致(Storage 层可去重)
+- `blake3(canonical)` 生成 meeting_id,**幂等**:同一转写两次跑 meeting_id 一致
+- 持久化:SQLite (8 表 + FTS5 BM25) + ChromaDB 1.x 双写,Saga 三状态机 (ingested→ready|failed) + 启动期崩溃恢复
+- 混合检索:Dense (Chroma cosine) + Sparse (FTS5 BM25 + jieba) → RRF 融合 → 时间衰减 → top-8
 - 5 workspace member(mb-core / mb-shared / mb-llm / mb-storage / mb-retrieval),严格分层
 
 ---
@@ -45,10 +47,11 @@ uv sync --group dev
 
 ### 3. 配 API key
 
-复制 `.env.example` → `.env.local`,填 DeepSeek API key(SiliconFlow key 可选,W1 UI 不用):
+复制 `.env.example` → `.env.local`,填 DeepSeek API key (SiliconFlow key 可选,不上传文件/不用 QA 页面时可略过):
 
 ```
 MB_DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+MB_SILICONFLOW_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
 `.env.local` 已在 `.gitignore` 里,永不进 git。
@@ -59,7 +62,7 @@ MB_DEEPSEEK_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 uv run pytest tests/integration/test_pipeline_smoke.py -v
 ```
 
-预期: `5 passed in 0.16s`。
+预期: `91 passed`。
 
 ### 5. 起 UI 体验(真调 DeepSeek,5-15 秒/次)
 
@@ -67,7 +70,10 @@ uv run pytest tests/integration/test_pipeline_smoke.py -v
 uv run python -m streamlit run apps/web/streamlit_app.py
 ```
 
-浏览器自动开 <http://localhost:8501>,粘贴 SRT/TXT 文本或拖上传文件,点 **🚀 跑 Pipeline**。
+浏览器自动开 <http://localhost:8501>,三页面:
+- **导入会议** — 粘贴/上传 SRT/VTT/TXT/JSON → Pipeline → 持久化
+- **会议列表** — 查看所有已导入的会议
+- **会议详情** — 查看转写/决议/承诺明细
 
 ---
 
@@ -75,27 +81,33 @@ uv run python -m streamlit run apps/web/streamlit_app.py
 
 ```
 MeetingBridge/
-├── apps/web/streamlit_app.py       # W1 极简体验 UI
+├── apps/web/
+│   ├── streamlit_app.py             # W3 多页面入口 (st.navigation)
+│   ├── pages/                       # 3 页面 (导入/列表/详情)
+│   └── services/                    # 应用边界 (lifecycle/ingest/meetings)
 ├── packages/
 │   ├── shared/  mb_shared/         # 配置 / ID / 日志 / embedding
 │   ├── core/    mb_core/           # Ingest + Chunker + Passes + Pipeline
 │   ├── llm/     mb_llm/            # LLMClient + FakeLLM
-│   ├── storage/ mb_storage/        # (W2 落地 SQLite + Chroma)
-│   └── retrieval/ mb_retrieval/    # (W3 落地 混合检索)
+│   ├── storage/ mb_storage/        # SQLite(8表+FTS5) + ChromaRepo + Saga + Reconcile
+│   └── retrieval/ mb_retrieval/    # HybridRetriever (dense+BM25+RRF+time decay)
 ├── tests/
 │   ├── conftest.py                 # 全局 fixture (fake_llm / SRT samples / factory)
-│   └── integration/                # 端到端冒烟测试
+│   ├── integration/                # 端到端 pipeline + provenance 测试
+│   ├── storage/                    # schema/mappers/sqlite/chroma/saga/reconcile
+│   ├── retrieval/                  # hybrid retrieval 测试
+│   └── web/                        # UI services + import allowlist 测试
 ├── docs/
 │   ├── TECHNICAL.md                # 技术文档 (随 Task 更新)
-│   └── adr/                        # 6 个 ADR
-├── .env.example                    # 配置模板
+│   └── adr/                        # 8 个 ADR
+├── .env.example                    # 配置模板 (MB_ 前缀)
 ├── pyproject.toml                  # uv workspace root
 └── uv.lock                         # 依赖锁
 ```
 
 ---
 
-## 已完成的 Task (W1: 0-20)
+## 已完成 Task (W1–W3: 0-30)
 
 | 阶段 | 内容 | Task |
 |---|---|---|
@@ -105,24 +117,28 @@ MeetingBridge/
 | D · Chunker | L1 逐 utterance / L2 语义段 / 独白 800 token 硬切兜底 | 13-15 |
 | E · Pipeline | Pass1 分段 / Pass2 决策+承诺 / Pass4 摘要 / run_pipeline 编排 | 16-18 |
 | F · 冒烟测试 | conftest fixture / 端到端 5 test | 19-20 |
+| G · Storage | SQLite schema (8表+FTS5) / mappers / sqlite_repo 读写 / ChromaDB spike + chroma_repo / Saga / Reconcile | 21-28 |
+| H · Retrieval | HybridRetriever (dense+BM25+RRF+time decay) | 29 |
+| I · Web UI | 多页面 Streamlit (导入/列表/详情) + durable ingest + services 边界 | 30 |
 
-**累计**: 35 Task、52+ 轮对抗性审查、消化 255+ findings(含 13 critical + 59+ major)、6 ADR。详见 [`docs/TECHNICAL.md`](docs/TECHNICAL.md)。
+**累计**: 45 Task、75+ 轮对抗性审查、消化 393+ findings(含 23 critical + 95+ major)、8 ADR。详见 [`docs/TECHNICAL.md`](docs/TECHNICAL.md)。
 
 ---
 
-## W1 边界(诚实标注)
+## 当前边界(诚实标注)
 
-- **不落 DB**:所有结果只在内存 / UI session,刷新即失(W2 起补 Storage)
-- **无检索 / QA**:W3 起补
-- **无 UI 分页**:单文件 pipeline,无历史会议列表(W3 起补)
-- **推理走云端**:转写文本会发到 DeepSeek 用于抽取(SiliconFlow embedding 现暂未启用)
+- **推理走云端**:转写文本会发到 DeepSeek 用于抽取; embedding 走 SiliconFlow API
+- **仅 DeepSeek**: Anhropic / OpenAI backend 未实现
+- **无 QA 页面**: 混合检索已可用,但前端 QA 搜索页尚未实现
+- **无承诺追踪/矛盾检测/决策路径**: 属于 W4+ 跨会议能力
+- **无 long-meeting 分段并行**: > 40k 字符 fail-fast
 - **Windows 优先**:数据默认 `D:\meetingbridge-data\`,启动时拒绝云盘同步路径
 
 ---
 
 ## 隐私边界
 
-- **存储本地**:未来 SQLite + Chroma 全部落 `D:\meetingbridge-data\`,不上云
+- **存储本地**:SQLite + Chroma 全部落 `D:\meetingbridge-data\`,不上云
 - **PII 日志脱敏**:INFO 级日志对 chunk 文本 / quote / statement 等字段做 sha256 hash
 - **API key**:仅在 `.env.local`(gitignored),日志侧无泄露路径
 
@@ -135,7 +151,7 @@ MeetingBridge/
 - **schema / 校验**:Pydantic v2 + pydantic-settings v2
 - **LLM**:openai SDK 1.40+(通过 DeepSeek base_url)+ tenacity(重试)
 - **Embedding**:SiliconFlow HTTP API(BGE-M3,1024 维)
-- **Storage**:SQLite + FTS5 / ChromaDB 1.x(W2 起)
+- **Storage**:SQLite(8 表 + FTS5 BM25)+ ChromaDB 1.x, Saga 三状态机 + 崩溃恢复
 - **日志**:structlog 24.4(JSON 输出 + PII redaction processor)
 - **ID**:blake3 8-byte 16-hex 指纹
 - **依赖 / 构建**:uv workspace(5 member,hatchling)
