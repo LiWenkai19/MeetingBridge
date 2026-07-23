@@ -306,6 +306,16 @@ class LLMClient:
         )
         return self._openai_lazy
 
+    async def aclose(self) -> None:
+        """Close the lazily-created async provider transport, if any.
+
+        A client created for a short-lived event loop must be closed before that loop exits;
+        otherwise its httpx connection pool can retain loop-bound resources.
+        """
+        if self._openai_lazy is not None:
+            await self._openai_lazy.close()
+            self._openai_lazy = None
+
     async def complete(
         self,
         prompt: str,

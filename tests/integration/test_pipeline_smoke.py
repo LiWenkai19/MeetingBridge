@@ -30,11 +30,10 @@ tests/integration/test_pipeline_smoke.py — W1 阶段 F 端到端冒烟测试 (
 
 from __future__ import annotations
 
-import pytest
 
 from mb_core import __version__ as _MB_CORE_VERSION
 from mb_core.pipeline import PipelineOutput, run_pipeline
-from mb_core.schemas import Chunk, MeetingExtraction, Pass2Result, Pass4Result, RawTranscript
+from mb_core.schemas import Chunk, MeetingExtraction, Pass4Result, RawTranscript
 from mb_shared.ids import make_meeting_id, make_utterance_id
 
 

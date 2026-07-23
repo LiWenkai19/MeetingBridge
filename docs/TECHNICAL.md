@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-23 (W3 Task 29 · mb_retrieval.hybrid 落地, 18/18 retrieval tests + 82/82 全仓绿)
+- **最后更新**: 2026-07-23 (W3 Task 30 · Streamlit services + durable Ingest 页面落地, 8 web tests)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -927,8 +927,9 @@ asyncio.run(main())
 | 27 | mb_storage.saga: durable status three-state machine (`ingested|ready|failed`); frozen `PreparedChunkUpsert` 防 TOCTOU; CAS status transitions; `persist_meeting` orchestration; typed errors without PII; exact-ID compensation authorized by durable `failed`; `BaseException` passthrough; read visibility gated by `ready`; ADR-008 | packages/storage/src/mb_storage/saga.py + packages/storage/src/mb_storage/sqlite_repo.py + packages/storage/src/mb_storage/chroma_repo.py + tests/storage/test_saga.py + docs/adr/008 | 2 (首轮 2 并行: 5 critical + 1 major + 3 minor + 4 nit; 收敛: TOCTOU 修复 + hydrate 非 ready 泄露 + mutable list 不可变 + 补偿日志级别; 全部修复; 最终 []；15/15 saga test + 39/39 storage regression + 54/54 全仓, Ruff+mypy+VS Code diagnostics 绿) |
 | 28 | mb_storage.reconcile: startup crash recovery; conservative `ingested/failed` cleanup without manifest; meeting-wide Chroma delete for orphan/partial records; dry-run mode; page-scanned `reconcile_all`; ADR-008 | packages/storage/src/mb_storage/reconcile.py + packages/storage/src/mb_storage/__init__.py + tests/storage/test_reconcile.py | 2 (并行双 agent 审查算法/error/crash/contract; 11/11 reconcile + 65/65 全仓 pytest, Ruff+mypy 绿) |
 | 29 | mb_retrieval.hybrid: Chroma dense top-50 + FTS5 BM25 top-50 L1; jieba tokenized query; equal-weight RRF fusion (k=60); 30-day half-life time decay; top-8 RetrievedChunk output; L1‑only channel for deterministic granularity; query‑length‑safe jieba→FTS5 pipeline; speaker‑name empty guard; `_meeting_timestamp` falsy‑safe `started_at` fallback; catch‑safe sparse channel degradation | packages/retrieval/src/mb_retrieval/hybrid.py + packages/retrieval/pyproject.toml + tests/retrieval/conftest.py + tests/retrieval/test_hybrid.py | 1 (首轮单 agent 审查: 1 high `ValueError` crash + 1 dense‑status‑filter + 3 low fixes; 全部修复; 18/18 retr + 82/82 全仓, Ruff+mypy 绿) |
+| 30 | Streamlit 多页面基础 + durable Ingest: `apps.web.services` 应用边界；ResourceContext + shared RLock；rollback-safe lifecycle；每 ingest 独立 LLMClient/event loop + aclose；pipeline→embedding→saga；privacy consent version；file/text limits；meeting list/detail query facade；pages import allowlist | apps/web/streamlit_app.py + apps/web/services/* + apps/web/pages/* + packages/llm/src/mb_llm/client.py + tests/web/* | 2 (1 agent review: 1 critical global-resource race + 4 high lifecycle/job/recovery + 3 medium；critical/主要当前范围修复；8 web tests + full regression) |
 
-**累计**: **44 Task 完成, 73+ 轮独立 review, 消化 385+ findings** (含 22 critical / 91+ major)。**W1 全部收官, W2 Storage 全部完成, W3 Retrieval 启动**。
+**累计**: **45 Task 完成, 75+ 轮独立 review, 消化 393+ findings** (含 23 critical / 95+ major)。**W1 全部收官, W2 Storage 全部完成, W3 Retrieval + UI 基础完成**。
 
 ### 6.3 W1 收官验证
 
@@ -1081,3 +1082,9 @@ asyncio.run(main())
   单 agent 首轮审查发现：FTS5 溢出 ValueError 未捕获、密集通道无 status 过滤、`started_at` 假值回退、speaker 空串 schema 违反、`_tokenize_query` 双重验证。全部修复。
   **18/18 retrieval tests；retrieval+storage+pipeline 82/82 全仓 pytest；目标 Ruff + focused mypy + git diff --check 全绿。**
   下一步 W3 前端：Streamlit UI 多页面重构 + 持久化 Ingest 页面。
+- 2026-07-23 · W3 Task 30 Streamlit services + durable Ingest 完成:
+  将 W1 单体 `streamlit_app.py` 重构为 `st.navigation` 多页面入口；新增 durable Ingest、ready meeting list、meeting detail 三页；页面只 import `apps.web.services`。
+  `services` 集成 pipeline/embedding/saga/query/lifecycle；ResourceContext 用共享 RLock 串行所有共享 SQLite/Chroma/embedding 操作；ExitStack 保证 partial startup 释放；每次 ingest 创建并 `aclose` 独立 LLMClient，避免跨 event loop transport 复用。
+  隐私 consent 文本按配置 data_root/provider 版本化；上传 1MB / 文本 40k 上限，拒绝 NUL/未知编码；startup reconcile error 在侧边栏可见。
+  1 agent 对抗审查发现 process-global unlocked resources critical、LLM cross-loop、daemon job ownership、partial startup leak、input size、import denylist、hard-coded consent 等；当前 Task 修复 critical + lifecycle/thread/input/import/privacy，recovery operation/job registry 延后后续任务。
+  **8 web tests（service ingest/query/lifecycle/import allowlist）+ 全仓回归；Ruff + focused mypy 绿。**

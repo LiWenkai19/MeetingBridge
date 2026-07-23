@@ -262,7 +262,7 @@ def test_settings(tmp_path: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
     **W1 边界**: 若 test 里已提前调 `get_settings()` (lru_cache 单例), 本 fixture 需要
     先 cache_clear。测试代码需注意先请 fixture 再调 get_settings。
     """
-    from mb_shared.config import Settings, get_settings
+    from mb_shared.config import get_settings
 
     # monkeypatch 环境变量, 让 Settings 首次构造时读到 tmp_path
     monkeypatch.setenv("MB_DATA_ROOT", str(tmp_path))
