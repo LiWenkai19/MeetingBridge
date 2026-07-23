@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-22 (W2 Task 26 · mb_storage.chroma_repo 落地, 4 轮审查收敛, 39/39 tests 绿)
+- **最后更新**: 2026-07-23 (W3 Task 29 · mb_retrieval.hybrid 落地, 18/18 retrieval tests + 82/82 全仓绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -692,6 +692,74 @@ ADR-007 说明 rename 不是 merge，Task 27 必须基于稳定 collection 重�
 **验证**: 39/39 pytest 全绿；Task 26 目标文件 Ruff 全绿；`chroma_repo.py` focused mypy
 (`--follow-untyped-imports`) 全绿；4 轮对抗/收敛审查最终无 critical/major。
 
+### 3.19 `mb_storage.saga` (Task 27, ADR-008)
+
+**公开 API**:
+- `persist_meeting(conn, chroma, output, *, embeddings, embedder_version, project_id=None)`
+- `PersistMeetingResult`: `created | already_ready` + 最终 `ready` + upsert 数
+- typed errors: `MeetingRecoveryRequiredError` / `PersistenceConflictError` /
+  `PersistenceFailedError`
+
+**durable 状态机**:
+- `ingested`: SQLite 已完整提交，Chroma 可能 zero/partial/complete，业务读不可见
+- `ready`: Chroma 写入完成且 SQLite CAS 确认，业务读可见
+- `failed`: 本次持久化失败，Chroma records 不具业务权威
+- 只允许 `ingested → ready|failed`; `ready` duplicate 幂等返回，`ingested/failed`
+  必须先由 Task 28 reconcile
+
+**防 TOCTOU**:
+- `chroma_repo.prepare_chunk_upsert()` 在 SQLite commit 前把 IDs/vectors/metadata/documents
+  全部冻结为不可变 `PreparedChunkUpsert`
+- `upsert_prepared_chunks()` 只消费该 snapshot，不二次读取 caller-owned iterable 或
+  `PipelineOutput` 的可变 list
+
+**补偿协议**:
+- Chroma 普通异常后先 CAS `ingested → failed`；只有重读确认 durable `failed` 才删除
+- 补偿只删 prepared request 的精确 IDs，不用 meeting-wide delete，不误伤其他会议
+- finalize commit 后抛错会重读状态；读到 `ready` 视为成功，未知状态 fail-closed 不删除
+- `BaseException` 不转换成普通失败；SQLite transaction cleanup 用 `BaseException` rollback
+  后立即 re-raise，留下可恢复的 `ingested` 中间态
+
+**读可见性**:
+- `list_meetings` 默认只列 `ready`，可用 `statuses=` 显式看 ingest history
+- FTS 和 by-meeting hydrate 默认只读 `ready`; reconcile 诊断可显式 `include_non_ready=True`
+- `get_meeting` 仍可读取任意状态
+
+**验证**: 新增 `tests/storage/test_saga.py` 15 项（真实 SQLite + PersistentClient + 4D vectors）;
+覆盖 happy/preflight/duplicate/project conflict/recovery-required/partial write compensation/
+compensation failure/BaseException/finalize ambiguous commit/status CAS/read visibility/PII-safe logs。
+全仓 54/54 pytest、Task 27 目标 Ruff、focused mypy、VS Code diagnostics 全绿。
+双 agent 对抗审查发现并修复：mutable input 二次读取 TOCTOU、hydrate 非 ready 泄露、
+prepared payload 内部 list 可变、补偿日志级别；Task 28 接手启动期 reconcile。
+
+### 3.20 `mb_storage.reconcile` (Task 28)
+
+**公开 API**:
+- `reconcile_meeting(conn, chroma, meeting_id, *, dry_run=False)`：单场恢复
+- `reconcile_all(conn, chroma, *, dry_run=False)`：分页扫描全部 `ingested/failed`
+- `ReconcileResult(scanned, chroma_cleaned, errors, dry_run)`：不可变摘要，可累加
+
+**保守恢复策略**:
+- `ingested + zero Chroma`：不操作，保留可诊断/可重试的 SQLite 事实
+- `ingested + any Chroma`：meeting-wide 删除所有 records，状态保持 ingested
+- `failed + zero Chroma`：不操作，保持 failed
+- `failed + any Chroma`：meeting-wide 删除所有 records，状态保持 failed
+- `ready`/missing：跳过，不扫描、不修改
+
+**为什么不自动提升 ready**:
+Task 27 没有把 expected chunk manifest 持久化到 SQLite，因此进程崩溃后无法证明 Chroma
+records 是完整集合还是多批写入的前缀。Task 28 只做 fail-closed cleanup，不猜测完整度，
+不执行 `ingested→ready`。用户可在上层显式决定删除/重试。
+
+**并发契约**:
+仅在 exclusive startup/reconciliation ownership 下运行，或持有与 `persist_meeting`
+相同的进程级锁。模块不自建 lease，也不与活跃 ingest 并发。所有日志只含 meeting_id、
+status、计数和异常类型，不含正文/vector/异常消息。
+
+**验证**: `tests/storage/test_reconcile.py` 11 项真实双库测试覆盖 zero/partial/complete、
+failed、dry-run、ready/missing skip、batch scan、error isolation、type guard；与 Task 27/26
+合跑 50/50，通过全量 storage+pipeline 65/65。目标 Ruff + focused mypy + diff check 全绿。
+
 ---
 
 ## 4. 关键契约
@@ -759,6 +827,7 @@ seq 一律 5 位 zero-pad, 5-10 位十进制 (上限 99_999_999)。
 | 005 | structured() 默认 json_object 不走 strict | Accepted |
 | 006 | mb_storage.schema DDL 补齐架构 §4.4 与 Pydantic schema 漂移 (7 列 + 5 CHECK + 5 FK SET NULL) | Accepted |
 | 007 | Chroma 稳定单 collection 与 Saga 边界 (rename 非 merge) | Accepted |
+| 008 | Durable Storage Saga — 状态、补偿与崩溃语义 | Accepted |
 
 ---
 
@@ -810,7 +879,7 @@ asyncio.run(main())
 | **D: Chunker** | 13-15 | ✅ 全部完成 |
 | **E: Pipeline 空壳** | 16-18 | ✅ 全部完成 |
 | **F: 冒烟测试** | 19-20 | ✅ 全部完成 (5/5 test 绿, 0.74s) |
-| **W2 · Storage 层** | 21+ | 🚧 进行中 (Task 21-24 SQLite schema/mappers/写入/查询路径完成) |
+| **W2 · Storage 层** | 21-28 | ✅ 全部完成 (schema/mappers/SQLite/Chroma/saga/reconcile) |
 
 ### 6.2 已完成 Task 明细
 
@@ -855,8 +924,11 @@ asyncio.run(main())
 | 24 | mb_storage/sqlite_repo.py 只读查询路径: `MeetingRecord` / `UtteranceSearchHit` / `DecisionAncestor`; get/list meetings; by-meeting utterances/decisions/commitments hydrate; FTS5 BM25 search; recursive CTE decision ancestors + path cycle guard; cursor-local sqlite3.Row; strict pagination/depth/query guards; concurrency RLock 契约 | packages/storage/src/mb_storage/sqlite_repo.py | 3 (2 并行 + 收敛; **1 major 同 connection 读写半成品 + 5 minor row_factory/类型/FTS长度/时区排序/稳定排序全修**, W1 5/5 冒烟 0.16s 无回归) |
 | 25 | ChromaDB 1.x API spike: PersistentClient 创建/持久化/重启; add/query/get(where)/upsert/update/delete; 单字段/$and/$or/$gte/bool/list `$contains`; 发现 1.x 支持 metadata list, 多字段 where 必须显式 `$and`, add() 重复 ID 静默跳过 | tests/storage/test_chromadb_1x_spike.py + docs/adr/004 | 2 (首轮 3 critical 主查询/时间范围/bool where + 4 major `$or`/update-delete/get(where) 等已修; 收敛审查无新增 critical/major; 7/7 spike + W1 5/5 = 12/12 全绿, 目标文件 Ruff 绿) |
 | 26 | mb_storage.chroma_repo: 稳定 cosine `mb_chunks`; explicit embeddings + float32 validation; PipelineOutput→metadata; record-level upsert; typed query/get; filter `$and`; version isolation; paginated IDs; exact-ID/meeting delete; idempotent close; ADR-007; 顺带 Pass1/Pass2 provenance validator | packages/storage/src/mb_storage/chroma_repo.py + tests/storage/test_chroma_repo.py + tests/integration/test_pipeline_provenance.py + docs/adr/007 | 4 (2 并行首轮 + 2 收敛; **12 major**: config/close/float32/result invariants/exact delete/Pipeline+citation integrity/np.float32/derived chunk/underflow 全修; 最终 []；39/39 test, focused Ruff+mypy 绿) |
+| 27 | mb_storage.saga: durable status three-state machine (`ingested|ready|failed`); frozen `PreparedChunkUpsert` 防 TOCTOU; CAS status transitions; `persist_meeting` orchestration; typed errors without PII; exact-ID compensation authorized by durable `failed`; `BaseException` passthrough; read visibility gated by `ready`; ADR-008 | packages/storage/src/mb_storage/saga.py + packages/storage/src/mb_storage/sqlite_repo.py + packages/storage/src/mb_storage/chroma_repo.py + tests/storage/test_saga.py + docs/adr/008 | 2 (首轮 2 并行: 5 critical + 1 major + 3 minor + 4 nit; 收敛: TOCTOU 修复 + hydrate 非 ready 泄露 + mutable list 不可变 + 补偿日志级别; 全部修复; 最终 []；15/15 saga test + 39/39 storage regression + 54/54 全仓, Ruff+mypy+VS Code diagnostics 绿) |
+| 28 | mb_storage.reconcile: startup crash recovery; conservative `ingested/failed` cleanup without manifest; meeting-wide Chroma delete for orphan/partial records; dry-run mode; page-scanned `reconcile_all`; ADR-008 | packages/storage/src/mb_storage/reconcile.py + packages/storage/src/mb_storage/__init__.py + tests/storage/test_reconcile.py | 2 (并行双 agent 审查算法/error/crash/contract; 11/11 reconcile + 65/65 全仓 pytest, Ruff+mypy 绿) |
+| 29 | mb_retrieval.hybrid: Chroma dense top-50 + FTS5 BM25 top-50 L1; jieba tokenized query; equal-weight RRF fusion (k=60); 30-day half-life time decay; top-8 RetrievedChunk output; L1‑only channel for deterministic granularity; query‑length‑safe jieba→FTS5 pipeline; speaker‑name empty guard; `_meeting_timestamp` falsy‑safe `started_at` fallback; catch‑safe sparse channel degradation | packages/retrieval/src/mb_retrieval/hybrid.py + packages/retrieval/pyproject.toml + tests/retrieval/conftest.py + tests/retrieval/test_hybrid.py | 1 (首轮单 agent 审查: 1 high `ValueError` crash + 1 dense‑status‑filter + 3 low fixes; 全部修复; 18/18 retr + 82/82 全仓, Ruff+mypy 绿) |
 
-**累计**: **41 Task 完成, 70+ 轮独立 review, 消化 358+ findings** (含 22 critical / 91+ major)。**W1 全部收官, W2 Task 21-26 完成**。
+**累计**: **44 Task 完成, 73+ 轮独立 review, 消化 385+ findings** (含 22 critical / 91+ major)。**W1 全部收官, W2 Storage 全部完成, W3 Retrieval 启动**。
 
 ### 6.3 W1 收官验证
 
@@ -867,15 +939,16 @@ asyncio.run(main())
 - `test_pipeline_pass4_fallback_on_llm_error`: FakeLLM 队列耗尽 → placeholder Pass4Result (含 "失败")
 - `test_pipeline_meeting_id_stable_across_runs`: 两次运行 meeting_id + utterance_id 完全一致
 
-**下一步 (W2 进行中)**:
+**下一步 (W3 · 前端)**:
 - ✅ Task 21: `mb_storage.schema` DDL + open_database (含 ADR-006 补齐架构漂移)
 - ✅ Task 22: `mb_storage.mappers` 8 个双向映射 (ADR-003 决策 2 落地)
 - ✅ Task 23: `mb_storage.sqlite_repo` insert_meeting 写入路径 + FTS5 手动 sync
 - ✅ Task 24: `mb_storage.sqlite_repo` 只读查询 + FTS5 search + 决策祖先 CTE
 - ✅ Task 25: ChromaDB 1.x API spike (7/7 测试全绿, ADR-004 验证结论更新)
 - ✅ Task 26: `mb_storage.chroma_repo` 单 collection CRUD + metadata + typed dense query (ADR-007)
-- Task 27: 基于 ADR-007 设计 SQLite + stable `mb_chunks` record-level upsert + durable status/compensation saga（不使用 collection rename）
-- Task 28: reconcile / 崩溃恢复与一致性检查
+- ✅ Task 27: `mb_storage.saga` durable status + frozen prepared write + exact-ID compensation (ADR-008)
+- ✅ Task 28: `mb_storage.reconcile` startup crash recovery + conservative cleanup
+- ✅ Task 29: `mb_retrieval.hybrid` Chroma dense + FTS5 BM25 + RRF fusion + time decay
 - Streamlit UI (apps/web) 从 W3 起
 
 ---
@@ -991,3 +1064,20 @@ asyncio.run(main())
   4 轮审查: 首轮双 agent 共 9 major（另有 2 个超出 Task 26 的 schema/saga 设计项）全部当前范围修复；收敛 2 major（np.float32、raw-derived chunk）和最终 1 major（逐分量 float32 underflow）全修，最终 verify `[]`.
   **39/39 pytest 全绿；目标文件 Ruff 全绿；chroma_repo focused mypy 全绿；git diff --check 无 whitespace error.**
   ADR-007 明确 collection rename 不是 merge，Task 27 改走 stable-main record-level saga 设计。
+- 2026-07-23 · Task 27 `mb_storage.saga` + ADR-008 完成:
+  SQLite durable 三状态 (`ingested|ready|failed`) + CAS；Chroma request 在 SQLite commit 前冻结为不可变 `PreparedChunkUpsert`，避免 one-shot iterable/可变 PipelineOutput 被二次读取；成功 CAS ready，普通失败先 CAS failed 再精确 ID 补偿，未知 durable state fail-closed 不删除；BaseException 透传给 Task 28。
+  正常 meeting list/FTS/by-meeting hydrate 默认只暴露 ready，reconcile 诊断可显式读取 non-ready；ready duplicate 幂等返回，ingested/failed 拒绝自动重写。
+  双 agent 首轮审查发现 mutable input TOCTOU、非 ready hydrate 泄露、prepared 内部 list 可变、补偿 observability 等问题并修复；`sqlite_repo.insert_meeting` transaction cleanup 扩展到 BaseException rollback/re-raise。
+  **15/15 saga tests；39/39 Task 26 storage/pipeline regressions；54/54 全仓 pytest；目标 Ruff、focused mypy、VS Code diagnostics、git diff --check 全绿。**
+  Task 28 接手 exclusive reconcile：扫描 ingested/failed、清理 orphan/partial Chroma、处理崩溃中间态。
+- 2026-07-23 · Task 28 `mb_storage.reconcile` 完成，W2 Storage 收官:
+  新增 `reconcile_meeting`/`reconcile_all` + `ReconcileResult`; exclusive startup 下扫描 ingested/failed。无 durable manifest 时不猜测 Chroma 完整度：zero records 保持现状，any records 做 meeting-wide cleanup，ready/missing 跳过。
+  dry-run 只报告不修改；单场错误隔离为 `errors=1` 并继续 batch scan；日志仅含 meeting_id/status/count/error type。`mb_storage.__init__` 导出公共 reconcile API。
+  **11/11 reconcile tests；reconcile+saga+Chroma+spike+pipeline 65/65；目标 Ruff + focused mypy + git diff --check 全绿。**
+  双 agent 审查覆盖算法/分页/并发独占/crash safety/Chroma API/test gaps；W2 Task 21-28 全部完成，下一步 W3 Retrieval。
+- 2026-07-23 · W3 Task 29 `mb_retrieval.hybrid` 完成:
+  `hybrid_retrieve` 入口：query embedding 由调用方预计算 → Chroma dense top-50 L1 + jieba tokenized FTS5 BM25 top-50 L1 → 等权 RRF (k=60) → 30 天半衰期 time decay → top-8 RetrievedChunk。
+  关键设计：密集+稀疏通道对齐为 L1 一致粒度，避免 L2 mapping 无 manifest 问题；jieba 分词后 OR 连接 + 长度截断防 FTS5 1000 字符溢出；FTS5 异常降级为仅密集通道；`_speaker_name` 空串 guard；`_meeting_timestamp` 假值安全前馈。
+  单 agent 首轮审查发现：FTS5 溢出 ValueError 未捕获、密集通道无 status 过滤、`started_at` 假值回退、speaker 空串 schema 违反、`_tokenize_query` 双重验证。全部修复。
+  **18/18 retrieval tests；retrieval+storage+pipeline 82/82 全仓 pytest；目标 Ruff + focused mypy + git diff --check 全绿。**
+  下一步 W3 前端：Streamlit UI 多页面重构 + 持久化 Ingest 页面。

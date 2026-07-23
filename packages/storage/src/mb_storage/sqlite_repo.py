@@ -110,9 +110,10 @@ from __future__ import annotations
 
 import logging
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Final
+from typing import Final, Literal, TypeAlias, cast
 
 from mb_core.pipeline import PipelineOutput
 from mb_core.schemas import Commitment, CommitmentDraft, Decision, Utterance
@@ -163,10 +164,13 @@ def _assert_commitment_draft_contract() -> None:
 _assert_commitment_draft_contract()
 
 __all__ = [
+    "MEETING_INGEST_STATUSES",
     "DecisionAncestor",
     "MeetingAlreadyExistsError",
+    "MeetingIngestStatus",
     "MeetingRecord",
     "UtteranceSearchHit",
+    "compare_and_set_meeting_status",
     "get_commitments_by_meeting",
     "get_decision_ancestors",
     "get_decisions_by_meeting",
@@ -177,6 +181,23 @@ __all__ = [
     "search_utterances",
     "seq_from_utterance_id",
 ]
+
+
+MeetingIngestStatus: TypeAlias = Literal["ingested", "ready", "failed"]
+MEETING_INGEST_STATUSES: Final[tuple[MeetingIngestStatus, ...]] = (
+    "ingested",
+    "ready",
+    "failed",
+)
+_MEETING_INGEST_STATUS_SET: Final[frozenset[str]] = frozenset(MEETING_INGEST_STATUSES)
+_ALLOWED_STATUS_TRANSITIONS: Final[
+    frozenset[tuple[MeetingIngestStatus, MeetingIngestStatus]]
+] = frozenset(
+    {
+        ("ingested", "ready"),
+        ("ingested", "failed"),
+    }
+)
 
 
 class MeetingAlreadyExistsError(Exception):
@@ -532,10 +553,9 @@ def insert_meeting(
       多 tab 并发上传, **必须** 外部用 `threading.Lock` 串行化 (或 Repository 层内建),
       否则两个 BEGIN/COMMIT 交错会破坏事务原子性 (SQLITE_BUSY 或部分数据丢失).
     - 顶层 `try/except: rollback; raise` 保证任一子步骤失败都无孤儿数据.
-    - **Future Chroma saga hook**: 架构 §4.4 line 331-337 完整 saga 需 SQLite 事务 +
-      Chroma add staging + rename. 本函数只做 SQLite 段. W3+ 集成方式**预定为**
-      kwarg 扩参 (`chroma_repo=None`), 保持 backwards-compat; 现有 caller (Streamlit
-      UI / evals runner) 无需 preempt 改写.
+    - **Chroma saga boundary**: 本函数只做 SQLite 段并以 `ingested` 提交。Task 27
+      的 `mb_storage.saga.persist_meeting` 在事务外调用 stable `mb_chunks` record-level
+      upsert，再用 CAS 把状态推进到 `ready` 或 `failed`；本函数不接受 Chroma handle。
     - **契约假设**: `Commitment(**draft.model_dump())` 依赖 `CommitmentDraft.model_fields
       ⊂ Commitment.model_fields` 且新增字段皆有 default. 见文件顶
       `_assert_commitment_draft_contract` 模块加载时校验.
@@ -584,7 +604,7 @@ def insert_meeting(
             meeting_id, type(exc).__name__,
         )
         raise
-    except Exception as exc:
+    except BaseException as exc:
         conn.rollback()
         _log.error(
             "sqlite_repo.insert_meeting.rollback meeting_id=%s error=%s",
@@ -614,7 +634,7 @@ class MeetingRecord:
     started_at: datetime | None
     source: str | None
     raw_path: str | None
-    status: str
+    status: MeetingIngestStatus
     created_at: datetime
 
 
@@ -698,8 +718,33 @@ def _execute_row(
         cursor.close()
 
 
+def _validate_ingest_status(name: str, value: object) -> MeetingIngestStatus:
+    """把外部/数据库状态收紧到 Task 27 的 durable 状态集合。"""
+    if not isinstance(value, str) or value not in _MEETING_INGEST_STATUS_SET:
+        raise ValueError(
+            f"{name} 只允许 {MEETING_INGEST_STATUSES!r}, 收到 {value!r}"
+        )
+    return cast(MeetingIngestStatus, value)
+
+
+def _validate_status_filter(
+    statuses: Sequence[MeetingIngestStatus],
+) -> tuple[MeetingIngestStatus, ...]:
+    if isinstance(statuses, (str, bytes)):
+        raise TypeError("statuses 必须是状态 Sequence, 不能是单个 str/bytes")
+    normalized = tuple(
+        _validate_ingest_status(f"statuses[{index}]", status)
+        for index, status in enumerate(statuses)
+    )
+    if not normalized:
+        raise ValueError("statuses 不能为空")
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("statuses 不能包含重复值")
+    return normalized
+
+
 def _row_to_meeting(row: sqlite3.Row) -> MeetingRecord:
-    """meetings sqlite3.Row → MeetingRecord; SQL 时间列统一经 mapper 解析."""
+    """meetings sqlite3.Row → MeetingRecord; SQL 时间列统一经 mapper 解析。"""
     started_at_raw = row["started_at"]
     return MeetingRecord(
         id=row["id"],
@@ -708,9 +753,67 @@ def _row_to_meeting(row: sqlite3.Row) -> MeetingRecord:
         started_at=sql_to_dt(started_at_raw) if started_at_raw else None,
         source=row["source"],
         raw_path=row["raw_path"],
-        status=row["status"],
+        status=_validate_ingest_status("meetings.status", row["status"]),
         created_at=sql_to_dt(row["created_at"]),
     )
+
+
+def compare_and_set_meeting_status(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+    *,
+    expected: MeetingIngestStatus,
+    desired: MeetingIngestStatus,
+) -> bool:
+    """原子推进一场会议的 durable ingest 状态。
+
+    仅允许 `ingested -> ready|failed`。函数自管一个短 SQLite 事务，不得在 caller
+    已开启的事务中调用；missing meeting 或 stale expected 返回 False。
+    """
+    expected_status = _validate_ingest_status("expected", expected)
+    desired_status = _validate_ingest_status("desired", desired)
+    if (expected_status, desired_status) not in _ALLOWED_STATUS_TRANSITIONS:
+        raise ValueError(
+            f"非法 meeting status transition: {expected_status!r} -> {desired_status!r}"
+        )
+    if conn.in_transaction:
+        raise sqlite3.ProgrammingError(
+            "compare_and_set_meeting_status 不能在已有 SQLite transaction 中调用"
+        )
+
+    try:
+        conn.execute("BEGIN")
+        cursor = conn.execute(
+            "UPDATE meetings SET status = ? WHERE id = ? AND status = ?",
+            (desired_status, meeting_id, expected_status),
+        )
+        changed = cursor.rowcount
+        if changed not in (0, 1):
+            raise sqlite3.DatabaseError(
+                f"meeting status CAS 预期更新 0/1 行, 实际 {changed} 行"
+            )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        _log.error(
+            "sqlite_repo.compare_and_set_status.rollback meeting_id=%s expected=%s "
+            "desired=%s error=%s",
+            meeting_id,
+            expected_status,
+            desired_status,
+            type(exc).__name__,
+        )
+        raise
+
+    _log.info(
+        "sqlite_repo.compare_and_set_status.done meeting_id=%s expected=%s desired=%s "
+        "changed=%s",
+        meeting_id,
+        expected_status,
+        desired_status,
+        bool(changed),
+    )
+    return bool(changed)
 
 
 # ─── Task 24: Meeting 查询 ──────────────────────────────────────
@@ -734,56 +837,73 @@ def list_meetings(
     conn: sqlite3.Connection,
     *,
     project_id: str | None = None,
+    statuses: Sequence[MeetingIngestStatus] = ("ready",),
     limit: int = 50,
     offset: int = 0,
 ) -> list[MeetingRecord]:
-    """按时间倒序列出会议, 可按 project_id 精确过滤.
+    """按时间倒序列出会议，默认只返回业务可见的 `ready` 状态。
 
-    `project_id=None` 表示**不过滤** (不是只查 project_id IS NULL). 无项目会议的
-    专项筛选若 UI 需要, 后续加 `unassigned_only=True` 显式参数, 不复用 None 双重语义.
+    `project_id=None` 表示**不过滤** (不是只查 project_id IS NULL)。无项目会议的
+    专项筛选若 UI 需要，后续加 `unassigned_only=True` 显式参数，不复用 None 双重语义。
+    ingest/reconcile 页面可显式传 `statuses=("ingested", "failed")` 查看非 ready 行。
 
-    排序: `COALESCE(started_at, created_at) DESC, id DESC` 保证同时间稳定分页.
+    排序: `COALESCE(started_at, created_at) DESC, id DESC` 保证同时间稳定分页。
     """
     _validate_page(limit=limit, offset=offset)
+    normalized_statuses = _validate_status_filter(statuses)
     columns = "id, project_id, title, started_at, source, raw_path, status, created_at"
-    if project_id is None:
-        rows = _execute_rows(
-            conn,
-            f"SELECT {columns} FROM meetings "  # noqa: S608 -- columns 是编译期常量
-            "ORDER BY julianday(COALESCE(started_at, created_at)) DESC, id DESC "
-            "LIMIT ? OFFSET ?",
-            (limit, offset),
-        )
-    else:
-        rows = _execute_rows(
-            conn,
-            f"SELECT {columns} FROM meetings WHERE project_id = ? "  # noqa: S608
-            "ORDER BY julianday(COALESCE(started_at, created_at)) DESC, id DESC "
-            "LIMIT ? OFFSET ?",
-            (project_id, limit, offset),
-        )
+    status_placeholders = ", ".join("?" for _ in normalized_statuses)
+    predicates = [f"status IN ({status_placeholders})"]
+    params: list[object] = [*normalized_statuses]
+    if project_id is not None:
+        predicates.append("project_id = ?")
+        params.append(project_id)
+    params.extend((limit, offset))
+    rows = _execute_rows(
+        conn,
+        f"SELECT {columns} FROM meetings WHERE {' AND '.join(predicates)} "  # noqa: S608
+        "ORDER BY julianday(COALESCE(started_at, created_at)) DESC, id DESC "
+        "LIMIT ? OFFSET ?",
+        tuple(params),
+    )
     return [_row_to_meeting(row) for row in rows]
 
 
 # ─── Task 24: 按会议 hydrate ────────────────────────────────────
 
 
+def _validate_include_non_ready(include_non_ready: object) -> bool:
+    if not isinstance(include_non_ready, bool):
+        raise TypeError(
+            "include_non_ready 必须是 bool, "
+            f"收到 {type(include_non_ready).__name__}"
+        )
+    return include_non_ready
+
+
 def get_utterances_by_meeting(
     conn: sqlite3.Connection,
     meeting_id: str,
+    *,
+    include_non_ready: bool = False,
 ) -> list[Utterance]:
-    """读取会议的全部 utterances, 按 seq 升序并 JOIN speaker display_name.
+    """读取会议的全部 utterances；默认仅允许业务可见的 ready 会议。
 
-    `speaker_id=NULL` 或 participant 被删后 SET NULL 时, mapper 返回
-    `SpeakerInfo(display_name="unknown", confidence=0.0)`; 三种 NULL 语义见
-    mappers.py 顶部契约.
+    `include_non_ready=True` 只供 ingest/reconcile 诊断路径显式使用。
+    `speaker_id=NULL` 或 participant 被删后 SET NULL 时，mapper 返回
+    `SpeakerInfo(display_name="unknown", confidence=0.0)`；三种 NULL 语义见
+    mappers.py 顶部契约。
     """
+    include_all = _validate_include_non_ready(include_non_ready)
+    status_clause = "" if include_all else " AND m.status = 'ready'"
     rows = _execute_rows(
         conn,
         "SELECT u.*, p.display_name AS speaker_display_name "
         "FROM utterances AS u "
+        "JOIN meetings AS m ON m.id = u.meeting_id "
         "LEFT JOIN participants AS p ON p.id = u.speaker_id "
-        "WHERE u.meeting_id = ? ORDER BY u.seq ASC, u.id ASC",
+        f"WHERE u.meeting_id = ?{status_clause} "  # noqa: S608 -- static clause
+        "ORDER BY u.seq ASC, u.id ASC",
         (meeting_id,),
     )
     return [
@@ -795,11 +915,18 @@ def get_utterances_by_meeting(
 def get_decisions_by_meeting(
     conn: sqlite3.Connection,
     meeting_id: str,
+    *,
+    include_non_ready: bool = False,
 ) -> list[Decision]:
-    """读取会议决策, 以 created_at/id 稳定升序, 经 mapper 双向 hydrate."""
+    """读取会议决策；默认仅允许业务可见的 ready 会议。"""
+    include_all = _validate_include_non_ready(include_non_ready)
+    status_clause = "" if include_all else " AND m.status = 'ready'"
     rows = _execute_rows(
         conn,
-        "SELECT * FROM decisions WHERE meeting_id = ? ORDER BY created_at ASC, id ASC",
+        "SELECT d.* FROM decisions AS d "
+        "JOIN meetings AS m ON m.id = d.meeting_id "
+        f"WHERE d.meeting_id = ?{status_clause} "  # noqa: S608 -- static clause
+        "ORDER BY d.created_at ASC, d.id ASC",
         (meeting_id,),
     )
     return [row_to_decision(row) for row in rows]
@@ -808,18 +935,24 @@ def get_decisions_by_meeting(
 def get_commitments_by_meeting(
     conn: sqlite3.Connection,
     meeting_id: str,
+    *,
+    include_non_ready: bool = False,
 ) -> list[CommitmentWithState]:
-    """读取会议承诺 + 当前状态, JOIN owner display_name.
+    """读取会议承诺 + 当前状态；默认仅允许业务可见的 ready 会议。
 
     返回 `CommitmentWithState` 而非只返 Commitment: Pydantic Commitment.initial_state
-    固定为 PENDING, SQL `current_state` 才是追踪后的当前状态.
+    固定为 PENDING, SQL `current_state` 才是追踪后的当前状态。
     """
+    include_all = _validate_include_non_ready(include_non_ready)
+    status_clause = "" if include_all else " AND m.status = 'ready'"
     rows = _execute_rows(
         conn,
         "SELECT c.*, p.display_name AS owner_display_name "
         "FROM commitments AS c "
+        "JOIN meetings AS m ON m.id = c.meeting_id "
         "LEFT JOIN participants AS p ON p.id = c.owner_participant_id "
-        "WHERE c.meeting_id = ? ORDER BY c.created_at ASC, c.id ASC",
+        f"WHERE c.meeting_id = ?{status_clause} "  # noqa: S608 -- static clause
+        "ORDER BY c.created_at ASC, c.id ASC",
         (meeting_id,),
     )
     return [row_to_commitment(row) for row in rows]
@@ -871,7 +1004,7 @@ def search_utterances(
         "JOIN utterances AS u ON u.rowid = utterances_fts.rowid "
         "JOIN meetings AS m ON m.id = u.meeting_id "
         "LEFT JOIN participants AS p ON p.id = u.speaker_id "
-        "WHERE utterances_fts MATCH ?"
+        "WHERE utterances_fts MATCH ? AND m.status = 'ready'"
         f"{where_meeting} "
         "ORDER BY bm25_score ASC, u.meeting_id ASC, u.seq ASC, u.id ASC LIMIT ?"
     )
@@ -905,6 +1038,7 @@ def get_decision_ancestors(
     decision_id: str,
     *,
     max_depth: int = _MAX_DECISION_ANCESTOR_DEPTH,
+    include_non_ready: bool = False,
 ) -> list[DecisionAncestor]:
     """按最近父决策 → 最远祖先顺序返回决策链 (架构 §4.5.4).
 
@@ -913,16 +1047,20 @@ def get_decision_ancestors(
     - DDL CHECK 只防 self-loop, 无法防 A→B→A 长环. recursive CTE 用 `path`
       (`|id|`) 防环, 同时 `max_depth` 硬限 1..1000 避免损坏库消耗无限 CPU.
     - Pydantic hydrate 仍会验证每个 DecisionId pattern; DB 手写脏数据 fail-fast.
+    - 默认仅允许业务可见的 ready 会议。
     """
     _validate_int("max_depth", max_depth, minimum=1, maximum=1000)
+    include_all = _validate_include_non_ready(include_non_ready)
+    status_clause = "" if include_all else " AND m.status = 'ready'"
 
     rows = _execute_rows(
         conn,
-        """
+        f"""
         WITH RECURSIVE ancestors(id, depth, path) AS (
-            SELECT id, 0, '|' || id || '|'
-            FROM decisions
-            WHERE id = ?
+            SELECT d.id, 0, '|' || d.id || '|'
+            FROM decisions AS d
+            JOIN meetings AS m ON m.id = d.meeting_id
+            WHERE d.id = ?{status_clause}
 
             UNION ALL
 
@@ -938,7 +1076,7 @@ def get_decision_ancestors(
         JOIN decisions AS d ON d.id = a.id
         WHERE a.depth > 0
         ORDER BY a.depth ASC
-        """,
+        """,  # noqa: S608 -- status_clause 只能是编译期常量
         (decision_id, max_depth),
     )
     return [

@@ -8,6 +8,8 @@ dependencies = [
     "mb-core",
     "mb-storage",
     "mb-llm",
+    "jieba>=0.42,<1.0",
+    "numpy>=2.0,<3.0",
 ]
 
 [build-system]
