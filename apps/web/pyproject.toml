@@ -1,0 +1,19 @@
+[project]
+name = "mb-web"
+version = "0.1.0"
+description = "MeetingBridge Streamlit web app"
+requires-python = ">=3.11,<3.14"
+dependencies = [
+    "mb-core",
+    "mb-retrieval",
+    "mb-storage",
+    "mb-llm",
+    "mb-shared",
+    "streamlit>=1.40,<2.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
+
+[tool.uv]
+package = true

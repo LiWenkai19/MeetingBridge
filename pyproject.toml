@@ -42,6 +42,7 @@ dev = [
 
 [tool.uv.workspace]
 members = [
+    "apps/web",
     "packages/core",
     "packages/retrieval",
     "packages/storage",
@@ -50,6 +51,7 @@ members = [
 ]
 
 [tool.uv.sources]
+mb-web = { workspace = true }
 mb-core = { workspace = true }
 mb-retrieval = { workspace = true }
 mb-storage = { workspace = true }
