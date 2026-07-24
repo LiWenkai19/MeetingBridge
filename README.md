@@ -21,42 +21,11 @@
 
 **关键设计**:
 - LLM 唯一入口 `LLMClient`(基于 openai SDK + DeepSeek `base_url`),配 tenacity 重试 + Pydantic 反哺重试
-- **多层兜底**:每一步 AI 调用失败都有备用方案——分段失败走字符切分、摘要失败用占位文本——不会整个程序崩溃。
-- 重复处理会自动跳过:同一份转写无论导入多少次，系统通过指纹识别去重，不会产生重复数据
-- **本地持久化**:断网也能用，数据存你电脑上，不依赖任何云端数据库。关机重启后数据还在。
-- **双重查找**（将来 QA 功能使用）:既能按关键词精确匹配，也能按句子含义搜索——搜"付钱"也能找到包含"转账"的发言。
-- **项目代码**按职责拆成 5 个独立模块，互不干扰、易于维护。
-
----
-
-## 通俗版介绍（给不写代码的人）
-
-### 这到底是什么？
-
-**每次开会**，你和同事在飞书/腾讯会议上聊了很多事情——谁做了什么承诺、做了什么决定、什么时候要完成。但没有分析工具，一周后你可能就忘了谁说了什么。
-
-**MeetingBridge** 就是帮你记住和管理这些东西的工具。你把会议的文字记录粘贴进去，它自动帮你分析：
-
-- 把会上说了什么梳理清楚：参会人、话题、决议、待办、总结
-- 以后还可以搜索和提问："李四承诺了什么？""上次讨论 API 升级是哪次会议？"
-
-### 怎么用？
-
-1. 把会议的 SRT 字幕文件或粘贴文字丢进来
-2. AI 自动分析并保存到本地
-3. 在会议列表和详情页查看结果
-
-### 数据在哪里？
-
-全部在你的电脑上（`D:\meetingbridge-data\`），不上传任何云端，断网也能查看历史记录。只有分析时需要联网调 AI。
-
-### 为什么只有 Pass1、Pass2、Pass4，没有 Pass3？
-
-原计划有 Pass3（术语词典）和 Pass4 的分层摘要，但**被砍掉了**——因为对 8 周演示版的观感贡献不大。架构文档列了这些"砍掉不做的"：
-
-> Pass3 术语词典 Agent、Pass4 分层摘要、Chrome 扩展、FastAPI 独立进程、Dashboard 环形图、A/B 流量分流、10 场评测收敛到 5 场... 等等。
-
-砍掉的原则：**如果 demo 用不到，就先不做**。先做对体验影响最大的功能——导入、分析、查看结果。术语词典和分层摘要留到以后再补。
+- 多层兜底:Pass1 低置信 → to_l2_chunks / 独白 → fallback_hard_split / Pass4 失败 → placeholder;**Pipeline 永不 crash**
+- `blake3(canonical)` 生成 meeting_id,**幂等**:同一转写两次跑 meeting_id 一致
+- 持久化:SQLite (8 表 + FTS5 BM25) + ChromaDB 1.x 双写,Saga 三状态机 (ingested→ready|failed) + 启动期崩溃恢复
+- 混合检索:Dense (Chroma cosine) + Sparse (FTS5 BM25 + jieba) → RRF 融合 → 时间衰减 → top-8
+- 5 workspace member(mb-core / mb-shared / mb-llm / mb-storage / mb-retrieval),严格分层
 
 ---
 
@@ -87,15 +56,15 @@ MB_SILICONFLOW_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 `.env.local` 已在 `.gitignore` 里,永不进 git。
 
-### 4. 跑测试（不耗 API 额度，秒级完成）
+### 4. 跑冒烟测试(不烧 token,秒级)
 
 ```powershell
 uv run pytest tests/integration/test_pipeline_smoke.py -v
 ```
 
-预期: `91 passed` 全部通过。
+预期: `91 passed`。
 
-### 5. 启动网页界面（真正调用 AI，需要联网）
+### 5. 起 UI 体验(真调 DeepSeek,5-15 秒/次)
 
 ```powershell
 uv run python -m streamlit run apps/web/streamlit_app.py
@@ -156,22 +125,22 @@ MeetingBridge/
 
 ---
 
-## 当前局限（诚实地告诉你现在还不能做什么）
+## 当前边界(诚实标注)
 
-- **分析需要联网**:文本会发给 DeepSeek（AI 分析）和 SiliconFlow（文本向量化），需要联网且有 API 额度。
-- **只支持 DeepSeek**: 暂时没用其他 AI 服务（如 Claude、GPT）。
-- **还不能搜索或提问**: 后台搜索能力已经完成，但网页界面上还没有搜索框和问答功能。这是下一步要做的。
-- **不能追踪承诺状态和检测矛盾**: 跨会议分析属于后续功能。
-- **不能处理超长会议**: 超过 40000 字的转写文本目前会被拒绝。
-- **设计上优先支持 Windows**: 数据默认存 `D:\meetingbridge-data\`，启动时会检查不在云盘同步文件夹下（避免文件被锁定）。
+- **推理走云端**:转写文本会发到 DeepSeek 用于抽取; embedding 走 SiliconFlow API
+- **仅 DeepSeek**: Anhropic / OpenAI backend 未实现
+- **无 QA 页面**: 混合检索已可用,但前端 QA 搜索页尚未实现
+- **无承诺追踪/矛盾检测/决策路径**: 属于 W4+ 跨会议能力
+- **无 long-meeting 分段并行**: > 40k 字符 fail-fast
+- **Windows 优先**:数据默认 `D:\meetingbridge-data\`,启动时拒绝云盘同步路径
 
 ---
 
-## 隐私保护
+## 隐私边界
 
-- **数据存在本地**: 所有分析和索引结果存你电脑的 `D:\meetingbridge-data\` 文件夹，不会上传到任何云端服务器。
-- **日志不泄露内容**: 运行日志里不会记录你的会议原文——敏感内容会被替换成不可逆的加密指纹。
-- **API 密钥安全**: 你的 DeepSeek 和 SiliconFlow 密钥只存在 `.env.local` 文件里，不会被提交到 Git 仓库。
+- **存储本地**:SQLite + Chroma 全部落 `D:\meetingbridge-data\`,不上云
+- **PII 日志脱敏**:INFO 级日志对 chunk 文本 / quote / statement 等字段做 sha256 hash
+- **API key**:仅在 `.env.local`(gitignored),日志侧无泄露路径
 
 ---
 
