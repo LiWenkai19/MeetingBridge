@@ -58,7 +58,7 @@ MB_SILICONFLOW_API_KEY=sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
 
 `.env.local` 已在 `.gitignore` 里,永不进 git。
 
-### 4. 跑测试（不耗 API 额度，秒级完成）
+### 4. 跑测试(不耗 API 额度,秒级完成)
 
 ```powershell
 uv run pytest tests/integration/test_pipeline_smoke.py -v
@@ -66,7 +66,7 @@ uv run pytest tests/integration/test_pipeline_smoke.py -v
 
 预期: `91 passed` 全部通过。
 
-### 5. 启动网页界面（真正调用 AI，需要联网）
+### 5. 起 UI 体验(真调 DeepSeek,5-15 秒/次)
 
 ```powershell
 uv run python -m streamlit run apps/web/streamlit_app.py
@@ -127,7 +127,7 @@ MeetingBridge/
 
 ---
 
-## 当前局限（诚实地告诉你现在还不能做什么）
+## 当前边界(诚实标注)
 
 - **分析需要联网**:文本会发给 DeepSeek（AI 分析）和 SiliconFlow（文本向量化），需要联网且有 API 额度。
 - **只支持 DeepSeek**: 暂时没用其他 AI 服务（如 Claude、GPT）。
@@ -138,7 +138,7 @@ MeetingBridge/
 
 ---
 
-## 隐私保护
+## 隐私边界
 
 - **数据存在本地**: 所有分析和索引结果存你电脑的 `D:\meetingbridge-data\` 文件夹，不会上传到任何云端服务器。
 - **日志不泄露内容**: 运行日志里不会记录你的会议原文——敏感内容会被替换成不可逆的加密指纹。
