@@ -127,20 +127,20 @@ MeetingBridge/
 
 ## 当前边界(诚实标注)
 
-- **分析需要联网**:文本会发给 DeepSeek（AI 分析）和 SiliconFlow（文本向量化），需要联网且有 API 额度。
-- **只支持 DeepSeek**: 暂时没用其他 AI 服务（如 Claude、GPT）。
-- **还不能搜索或提问**: 后台搜索能力已经完成，但网页界面上还没有搜索框和问答功能。这是下一步要做的。
-- **不能追踪承诺状态和检测矛盾**: 跨会议分析属于后续功能。
-- **不能处理超长会议**: 超过 40000 字的转写文本目前会被拒绝。
-- **设计上优先支持 Windows**: 数据默认存 `D:\meetingbridge-data\`，启动时会检查不在云盘同步文件夹下（避免文件被锁定）。
+- **推理走云端**:转写文本会发到 DeepSeek 用于抽取; embedding 走 SiliconFlow API
+- **仅 DeepSeek**: Anhropic / OpenAI backend 未实现
+- **无 QA 页面**: 混合检索已可用,但前端 QA 搜索页尚未实现
+- **无承诺追踪/矛盾检测/决策路径**: 属于 W4+ 跨会议能力
+- **无 long-meeting 分段并行**: > 40k 字符 fail-fast
+- **Windows 优先**:数据默认 `D:\meetingbridge-data\`,启动时拒绝云盘同步路径
 
 ---
 
 ## 隐私边界
 
-- **数据存在本地**: 所有分析和索引结果存你电脑的 `D:\meetingbridge-data\` 文件夹，不会上传到任何云端服务器。
-- **日志不泄露内容**: 运行日志里不会记录你的会议原文——敏感内容会被替换成不可逆的加密指纹。
-- **API 密钥安全**: 你的 DeepSeek 和 SiliconFlow 密钥只存在 `.env.local` 文件里，不会被提交到 Git 仓库。
+- **存储本地**:SQLite + Chroma 全部落 `D:\meetingbridge-data\`,不上云
+- **PII 日志脱敏**:INFO 级日志对 chunk 文本 / quote / statement 等字段做 sha256 hash
+- **API key**:仅在 `.env.local`(gitignored),日志侧无泄露路径
 
 ---
 
