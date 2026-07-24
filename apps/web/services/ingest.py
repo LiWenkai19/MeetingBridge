@@ -64,7 +64,7 @@ def _error_message(exc: Exception) -> str:
         )
     if isinstance(exc, ValueError):
         return f"参数无效：{exc}"
-    return f"处理失败（{type(exc).__name__}）。"
+    return f"处理失败（{type(exc).__name__}: {exc!s}）。"
 
 
 def run_ingest_pipeline(
