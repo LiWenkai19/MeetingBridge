@@ -394,6 +394,99 @@ class SiliconFlowEmbedding:
             self._client_lazy = None
         self._closed = True
 
+    # ── Batch embedding ────────────────────────────────────────────
+    _BATCH_MAX_INPUTS = 16
+
+    def embed_batch(self, texts: list[str]) -> list[np.ndarray]:
+        """Batch-embed multiple texts in one API call (max 16 inputs).
+
+        SiliconFlow /v1/embeddings accepts ``input`` as a list of strings and returns
+        one vector per input element. Falls back to sequential single calls when the
+        batch size is 1.
+        """
+        if not texts:
+            return []
+        caller_must = (
+            f"embed_batch 最多接受 {self._BATCH_MAX_INPUTS} 段文本，收到 {len(texts)}"
+        )
+        if len(texts) > self._BATCH_MAX_INPUTS:
+            raise ValueError(caller_must)
+        client = self._client()
+        model_id = self._settings.siliconflow_embed_model
+        try:
+            resp = client.post(
+                "/embeddings",
+                json={"model": model_id, "input": texts, "encoding_format": "float"},
+            )
+        except httpx.TransportError as exc:
+            raise EmbeddingError(
+                f"SiliconFlow embedding batch 网络异常: {type(exc).__name__}: {exc!s}"[:300]
+            ) from exc
+        if resp.status_code >= 400:
+            raise EmbeddingError(
+                f"SiliconFlow embedding batch HTTP {resp.status_code}: {resp.text[:200]}"
+            )
+        try:
+            payload = resp.json()
+            data = payload["data"]
+        except (KeyError, ValueError, TypeError) as exc:
+            raise EmbeddingError(
+                f"SiliconFlow embedding batch 响应格式异常: {type(exc).__name__}: {exc!s}"
+            ) from exc
+        if len(data) != len(texts):
+            raise EmbeddingError(
+                f"SiliconFlow embedding batch 返回数量不匹配: "
+                f"期望 {len(texts)}, 收到 {len(data)}"
+            )
+        vectors: list[np.ndarray] = []
+        for idx, item in enumerate(data):
+            vector_list = item.get("embedding")
+            if not vector_list:
+                raise EmbeddingError(
+                    f"SiliconFlow embedding batch data[{idx}] 缺 embedding"
+                )
+            vec = np.asarray(vector_list, dtype=np.float32)
+            if vec.shape != (BGE_M3_DIM,):
+                raise EmbeddingError(
+                    f"SiliconFlow embedding batch data[{idx}] 维度异常: "
+                    f"期望 ({BGE_M3_DIM},), 收到 {vec.shape}"
+                )
+            vectors.append(vec)
+        return vectors
+
+    def embed_batch_cached(self, texts: list[str]) -> list[np.ndarray]:
+        """Batch embed with per-text cache: each text independently sourced from cache or API."""
+        result: list[np.ndarray] = []
+        uncached_texts: list[str] = []
+        uncached_indices: list[int] = []
+        for idx, text in enumerate(texts):
+            cache_key = self._cache_key(text)
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                result.append(cached)
+                # pad the aligned lists with a placeholder so indices stay in sync
+                uncached_texts.append("")
+                uncached_indices.append(-1)
+            else:
+                result.append(np.empty(0))
+                uncached_texts.append(text)
+                uncached_indices.append(idx)
+        if not any(uncached_indices):
+            return result
+        # Collapse into real batches of ≤16
+        real_indices = [i for i in uncached_indices if i >= 0]
+        real_texts = [t for t in uncached_texts if t]
+        for batch_start in range(0, len(real_indices), self._BATCH_MAX_INPUTS):
+            batch_end = min(batch_start + self._BATCH_MAX_INPUTS, len(real_indices))
+            batch_texts = real_texts[batch_start:batch_end]
+            vectors = self.embed_batch(batch_texts)
+            for j, vec in enumerate(vectors):
+                idx = real_indices[batch_start + j]
+                cache_key = self._cache_key(real_texts[batch_start + j])
+                self._cache[cache_key] = vec
+                result[idx] = vec
+        return result
+
     def __enter__(self) -> SiliconFlowEmbedding:
         return self
 
@@ -406,5 +499,7 @@ __all__ = [
     "BGE_M3_MAX_TOKENS",
     "EmbeddingError",
     "SiliconFlowEmbedding",
+    "embed_batch",
+    "embed_batch_cached",
     "estimate_tokens",
 ]

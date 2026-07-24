@@ -139,7 +139,16 @@ def run_ingest_pipeline(
                 message=f"正在生成 {len(chunks)} 个文本向量…",
                 started_at=started_at,
             )
-            embeddings = {chunk.chunk_id: emb.embed_cached(chunk.text) for chunk in chunks}
+            # Batch: SiliconFlow supports up to 16 inputs per call.
+            embeddings: dict[str, object] = {}
+            batch_size = 16
+            chunk_ids = [c.chunk_id for c in chunks]
+            texts = [c.text for c in chunks]
+            for i in range(0, len(chunk_ids), batch_size):
+                batch_ids = chunk_ids[i : i + batch_size]
+                batch_texts = texts[i : i + batch_size]
+                vectors = emb.embed_batch_cached(batch_texts)
+                embeddings.update(dict(zip(batch_ids, vectors, strict=True)))
 
             _emit(
                 events,
