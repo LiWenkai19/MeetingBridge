@@ -135,6 +135,7 @@ async def run_pipeline(
     *,
     adapter: IngestionAdapter | None = None,
     model: str | None = None,
+    progress_callback: Any | None = None,
 ) -> PipelineOutput:
     """架构 §3.1 数据流的顶层 Pipeline。
 
@@ -183,6 +184,8 @@ async def run_pipeline(
         "pipeline.start meeting_id=%s total_char=%d n_utterances=%d",
         raw.meeting_id, total_char, len(raw.utterances),
     )
+    if progress_callback is not None:
+        progress_callback("ingest", "解析完成, 开始分段…")
 
     # ─── Step 2: L1 Chunker ─────────────────────────────────────
     l1_chunks = to_l1_chunks(raw.utterances, raw.meeting_id)
@@ -207,6 +210,8 @@ async def run_pipeline(
         l2_chunks = fallback_hard_split(raw.utterances, raw.meeting_id)
     else:
         # 多说话人: Pass1 LLM 分段, 低置信 / 失败 → 启发式兜底
+        if progress_callback is not None:
+            progress_callback("pass1", "正在执行 Pass1 分段…")
         try:
             # 预生成 chunk_id pool (粗估每 5 utterance 一个 L2)
             estimated_l2_count = max(3, len(raw.utterances) // 5)
@@ -248,9 +253,13 @@ async def run_pipeline(
     )
 
     # ─── Step 4: Pass2 chunk-level 遍历 ─────────────────────────
+    if progress_callback is not None:
+        progress_callback("pass2", f"正在抽取决策和承诺 ({len(l2_chunks)} 段)…")
     pass2_result = await _run_pass2_across_chunks(l2_chunks, raw, llm, model=model)
 
     # ─── Step 5: Pass4 全局摘要 ─────────────────────────────────
+    if progress_callback is not None:
+        progress_callback("pass4", "正在生成全局摘要…")
     pass4_result = await _run_pass4_safe(raw, llm, model=model)
 
     # ─── Step 6: 组装 Pass1Result (若 Pass1 未成功或独白, 用兜底占位) ─

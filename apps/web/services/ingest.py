@@ -112,9 +112,13 @@ def run_ingest_pipeline(
             _emit(
                 events,
                 phase="pipeline",
-                message="正在解析转写并执行 Pass1 / Pass2 / Pass4…",
+                message="正在解析转写…",
                 started_at=started_at,
             )
+
+            def _pipeline_progress(phase: str, message: str) -> None:
+                _emit(events, phase=phase, message=message, started_at=started_at)
+
             runner = pipeline_runner or run_pipeline
             # A fresh LLMClient belongs to this asyncio.run event loop. It is closed before
             # the loop exits so no loop-bound httpx pool leaks into a later ingest.
@@ -122,7 +126,11 @@ def run_ingest_pipeline(
 
             async def _run_and_close() -> Any:
                 try:
-                    return await runner(raw_text=normalized_text, llm=llm)
+                    return await runner(
+                        raw_text=normalized_text,
+                        llm=llm,
+                        progress_callback=_pipeline_progress,
+                    )
                 finally:
                     if llm is not None:
                         await llm.aclose()
