@@ -382,6 +382,8 @@ async def _run_pass2_across_chunks(
     """
     all_decisions = []
     all_drafts = []
+    seen_decision_ids: set[str] = set()
+    seen_commitment_ids: set[str] = set()
     for chunk in l2_chunks:
         try:
             p2 = await run_pass2(chunk, raw, llm, model=model)
@@ -391,8 +393,24 @@ async def _run_pass2_across_chunks(
                 chunk.chunk_id, type(exc).__name__, exc,
             )
             continue
-        all_decisions.extend(p2.decisions)
-        all_drafts.extend(p2.commitments)
+        for d in p2.decisions:
+            if d.id in seen_decision_ids:
+                _log.warning(
+                    "pipeline.pass2.dup_decision_id id=%s chunk_id=%s — skipping",
+                    d.id, chunk.chunk_id,
+                )
+                continue
+            seen_decision_ids.add(d.id)
+            all_decisions.append(d)
+        for c in p2.commitments:
+            if c.id in seen_commitment_ids:
+                _log.warning(
+                    "pipeline.pass2.dup_commitment_id id=%s chunk_id=%s — skipping",
+                    c.id, chunk.chunk_id,
+                )
+                continue
+            seen_commitment_ids.add(c.id)
+            all_drafts.append(c)
 
     return Pass2Result(decisions=all_decisions, commitments=all_drafts)
 
