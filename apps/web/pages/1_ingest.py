@@ -21,20 +21,20 @@ _MAX_TEXT_CHARS = 40_000
 def _require_privacy(ctx: ResourceContext) -> bool:
     if st.session_state.get("privacy_consent_version") == _PRIVACY_CONSENT_VERSION:
         return True
-    with st.popover("🔒 隐私同意", use_container_width=True):
+    with st.popover("隐私同意", use_container_width=True):
         st.markdown(
             "您的转写文本会被发送到 **DeepSeek** (LLM 分析) 和 **SiliconFlow** (文本向量化) "
-            f"的云端 API 进行处理，并写入配置的本地目录 `{ctx.settings.data_root}`。"
+            f"的云端 API 进行处理，并写入本地 `{ctx.settings.data_root}`。"
         )
-        if st.button("我同意，继续"):
+        if st.button("同意并继续"):
             st.session_state["privacy_consent_version"] = _PRIVACY_CONSENT_VERSION
             st.rerun()
     return False
 
 
 def main() -> None:
-    st.title("📥 导入会议")
-    st.caption("粘贴转写文本或上传文件 → 走 Pipeline → 持久化到本地 SQLite 和 Chroma 索引")
+    st.title("导入会议")
+    st.caption("粘贴转写文本或上传文件 → Pipeline → 持久化到本地 SQLite 和 Chroma 索引")
 
     ctx: ResourceContext = st.session_state["resource_ctx"]
     settings = ctx.settings
@@ -45,7 +45,7 @@ def main() -> None:
 
     left, right = st.columns([1, 1])
     with left:
-        st.subheader("① 粘贴文本")
+        st.subheader("粘贴文本")
         pasted = st.text_area(
             "SRT / VTT / TXT / JSON 均支持",
             height=240,
@@ -54,7 +54,7 @@ def main() -> None:
             label_visibility="collapsed",
         )
     with right:
-        st.subheader("② 或上传文件")
+        st.subheader("或上传文件")
         uploaded = st.file_uploader(
             "拖入 .srt / .vtt / .txt / .json",
             type=["srt", "vtt", "txt", "json"],
@@ -63,16 +63,16 @@ def main() -> None:
         uploaded_text = ""
         if uploaded is not None:
             if uploaded.size > _MAX_UPLOAD_BYTES:
-                st.error(f"文件最大 {_MAX_UPLOAD_BYTES // 1000} KB。")
+                st.error(f"文件最大 {_MAX_UPLOAD_BYTES // 1000} KB")
             else:
                 raw = uploaded.read()
                 if b"\x00" in raw:
-                    st.error("文件包含二进制 NUL 字节，不是受支持的文本文件。")
+                    st.error("文件包含二进制内容，不是受支持的文本文件。")
                 else:
                     for enc in ("utf-8-sig", "utf-8", "gbk"):
                         try:
                             uploaded_text = raw.decode(enc)
-                            st.success(f"已读入 `{uploaded.name}` ({len(raw)} bytes, {enc})")
+                            st.success(f"已读入 `{uploaded.name}` ({len(raw)} 字节, {enc})")
                             break
                         except UnicodeDecodeError:
                             continue
@@ -80,14 +80,14 @@ def main() -> None:
                         st.error("文件编码识别失败（支持 UTF-8/GBK）。")
     final_text = uploaded_text.strip() or pasted.strip()
     if len(final_text) > _MAX_TEXT_CHARS:
-        st.error(f"转写文本最长 {_MAX_TEXT_CHARS} 字符，当前 {len(final_text)}。")
+        st.error(f"转写文本最长 {_MAX_TEXT_CHARS} 字，当前 {len(final_text)} 字。")
         final_text = ""
 
     project_id = st.text_input("项目 ID（可选）", placeholder="留空表示不归属项目")
     normalized_project_id = project_id.strip() if project_id and project_id.strip() else None
 
     disabled = not final_text
-    if st.button("🚀 导入并持久化", disabled=disabled, type="primary"):
+    if st.button("导入并持久化", disabled=disabled, type="primary"):
         events: queue.Queue[IngestProgress] = queue.Queue()
         result_container: list[tuple[object | None, object | None]] = []
         thread = threading.Thread(
@@ -105,18 +105,18 @@ def main() -> None:
             },
             daemon=True,
         )
-        with st.status("⏳ 处理中…", expanded=True) as status:
+        with st.status("处理中…", expanded=True) as status:
             thread.start()
             while thread.is_alive():
                 try:
                     ev = events.get(timeout=0.2)
                     if ev.phase == "error":
-                        status.update(label=f"❌ {ev.message}", state="error")
+                        status.update(label=f"失败：{ev.message}", state="error")
                         st.error(ev.message)
                         break
                     if ev.phase == "done":
-                        status.update(label=f"✅ {ev.message}", state="complete")
-                        st.success(f"完成（{ev.elapsed_s:.1f}s）")
+                        status.update(label=f"完成：{ev.message}", state="complete")
+                        st.success(f"处理完成（{ev.elapsed_s:.1f} 秒）")
                         break
                     status.write(f"**{ev.phase}** ({ev.elapsed_s:.1f}s): {ev.message}")
                 except queue.Empty:
@@ -127,9 +127,9 @@ def main() -> None:
             persist_result, _ = result_container[0]
             if persist_result is not None:
                 mid = persist_result.meeting_id
-                st.markdown(f"meeting_id: `{mid}`")
+                st.markdown(f"会议 ID: `{mid}`")
                 st.markdown(
-                    f"👉 前往 **会议详情** 页面，输入 `{mid}` 查看。"
+                    f"可在 **会议详情** 页面输入 `{mid}` 查看分析结果。"
                 )
 
 

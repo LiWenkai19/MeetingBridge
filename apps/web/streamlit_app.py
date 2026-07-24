@@ -21,7 +21,7 @@ def _get_resources() -> ResourceContext:
 
 def _main() -> None:
     st.set_page_config(
-        page_title="MeetingBridge",
+        page_title="MeetingBridge · 会议分析",
         page_icon="🌉",
         layout="wide",
         initial_sidebar_state="expanded",
@@ -43,14 +43,14 @@ def _main() -> None:
     )
     with st.sidebar:
         st.title("🌉 MeetingBridge")
-        st.caption("W3 · 多页面")
+        st.caption("会议增强层 · Demo")
         st.markdown(
             f"""
             **配置状态**
-            - LLM: `{settings.deepseek_model}` @ deepseek
+            - LLM: `{settings.deepseek_model}` @ DeepSeek
             - Key: `{key_masked}`
-            - Data root: `{settings.data_root}`
-            - Env: `{settings.env}`
+            - 数据目录: `{settings.data_root}`
+            - 环境: `{settings.env}`
             """
         )
         st.markdown("---")
@@ -64,7 +64,11 @@ def _main() -> None:
 
     pages_dir = Path(__file__).resolve().parent / "pages"
     pages = sorted(pages_dir.glob("*.py"))
-    nav_pages = [st.Page(str(p)) for p in pages]
+    nav_pages = [
+        st.Page(str(pages_dir / "1_ingest.py"), title="导入会议", icon="📥"),
+        st.Page(str(pages_dir / "2_meeting_list.py"), title="会议列表", icon="📋"),
+        st.Page(str(pages_dir / "3_meeting_detail.py"), title="会议详情", icon="📄"),
+    ]
     selected = st.navigation(nav_pages, position="sidebar")
     selected.run()
 
