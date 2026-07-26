@@ -18,13 +18,84 @@ Pipeline (Task 18) 合并所有 chunk 的 Pass2Result 后:
 
 from __future__ import annotations
 
+from datetime import UTC, date
+import re
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from mb_core.schemas import Chunk, Pass2Result, RawTranscript
+from mb_core.schemas import (
+    Chunk,
+    CommitmentDraft,
+    MeetingTemporalContext,
+    Pass2Result,
+    RawTranscript,
+)
 
 
 # W1 单 chunk char 上限 (Pass2 是 chunk-level, 通常 300-600 char, 5000 char hard_max)
 _PASS2_CHUNK_CHAR_LIMIT = 5000
+
+_ABSOLUTE_DATE_PATTERNS = (
+    re.compile(r"(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})"),
+    re.compile(r"(?P<year>\d{4})/(?P<month>\d{1,2})/(?P<day>\d{1,2})"),
+    re.compile(r"(?P<year>\d{4})年(?P<month>\d{1,2})月(?P<day>\d{1,2})[日号]"),
+)
+
+
+def _absolute_date_in_expression(expression: str) -> date | None:
+    for pattern in _ABSOLUTE_DATE_PATTERNS:
+        match = pattern.search(expression)
+        if match is None:
+            continue
+        try:
+            return date(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+            )
+        except ValueError:
+            return None
+    return None
+
+
+def _validate_commitment_deadline(
+    draft: CommitmentDraft,
+    *,
+    raw: RawTranscript,
+    temporal_context: MeetingTemporalContext,
+) -> CommitmentDraft:
+    """校验 deadline 的原文锚点与日历依据；失败只清时间字段。"""
+    expression = draft.deadline_expression
+    if expression is None:
+        if draft.deadline is None:
+            return draft
+        return draft.model_copy(update={"deadline": None})
+
+    utterance_by_id = {u.utterance_id: u for u in raw.utterances}
+    cited_texts = [
+        utterance_by_id[uid].text
+        for uid in draft.utterance_ids
+        if uid in utterance_by_id
+    ]
+    if not any(expression in text for text in cited_texts):
+        return draft.model_copy(
+            update={"deadline": None, "deadline_expression": None}
+        )
+    if draft.deadline is None:
+        return draft
+
+    absolute_date = _absolute_date_in_expression(expression)
+    if temporal_context.meeting_date is None and absolute_date is None:
+        return draft.model_copy(update={"deadline": None})
+
+    deadline_utc = draft.deadline.astimezone(UTC)
+    if absolute_date is not None:
+        local_date = deadline_utc.astimezone(
+            ZoneInfo(temporal_context.timezone_name)
+        ).date()
+        if local_date != absolute_date:
+            return draft.model_copy(update={"deadline": None})
+    return draft.model_copy(update={"deadline": deadline_utc})
 
 
 # W1 占位 prompt template (含 "JSON" 字样, ADR-005 硬要求)
@@ -45,11 +116,18 @@ _PASS2_PROMPT_TEMPLATE = """\
     id (格式 `{meeting_id}#com#<5-10 位数字>`),
     owner (承诺方 name, 必须在会议参会人内),
     action (动词开头, <=1000 字),
-    deadline (UTC ISO datetime, 若无明确 deadline 填 null),
+    deadline (已安全解析的 UTC ISO datetime；无法安全解析填 null),
+    deadline_expression (逐字复制引用 utterance 中的最小时间表达；无 deadline 填 null),
     utterance_ids (list, 至少 1 条; **必须**来自本段 chunk 的 utterance_ids),
     quote, confidence
   }}
   (initial_state="PENDING" 由 Pipeline 层填, LLM 不需输出)
+- deadline 规则：
+  - deadline_expression 必须逐字来自本条 commitment 引用的 utterance
+  - 会议日期已知时，可按会议时区解析相对表达，再输出 UTC deadline
+  - 会议日期 unknown 时，“下周三/月底前”等相对表达必须保留 expression 且 deadline=null
+  - 含完整年月日的绝对表达可直接解析；不得使用当前时间、抓取/导入时间或猜测年份
+  - 只有 expression 不足以确定时分时，日期型 deadline 按会议当地 23:59:59 解释
 - **无决策/承诺时输出空数组** `[]`, 不要省略字段
 
 **必须以 JSON 输出**, 严格匹配 schema。
@@ -59,6 +137,9 @@ _PASS2_PROMPT_TEMPLATE = """\
 - meeting_id: {meeting_id}
 - 当前 chunk_id: {chunk_id}
 - chunk 语言: {language}
+- canonical meeting_date: {meeting_date}
+- meeting_date_source: {meeting_date_source}
+- meeting timezone: {timezone_name}
 
 ## 本段 chunk 的 utterance 明细
 
@@ -75,6 +156,7 @@ _PASS2_PROMPT_TEMPLATE = """\
 def _build_pass2_prompt(
     chunk: Chunk,
     raw: RawTranscript,
+    temporal_context: MeetingTemporalContext,
 ) -> str:
     """构造 Pass2 prompt (W1 占位版)。
 
@@ -94,6 +176,13 @@ def _build_pass2_prompt(
         meeting_id=chunk.meeting_id,
         chunk_id=chunk.chunk_id,
         language=raw.meta.language,
+        meeting_date=(
+            temporal_context.meeting_date.isoformat()
+            if temporal_context.meeting_date is not None
+            else "unknown"
+        ),
+        meeting_date_source=temporal_context.source,
+        timezone_name=temporal_context.timezone_name,
         utterances_block=utterances_block,
         chunk_text=chunk.text,
     )
@@ -102,6 +191,7 @@ def _build_pass2_prompt(
 async def run_pass2(
     chunk: Chunk,
     raw: RawTranscript,
+    temporal_context: MeetingTemporalContext,
     llm: Any,
     *,
     model: str | None = None,
@@ -148,7 +238,7 @@ async def run_pass2(
             f"chunk_id={chunk.chunk_id!r} len={len(chunk.text)}"
         )
 
-    prompt = _build_pass2_prompt(chunk, raw)
+    prompt = _build_pass2_prompt(chunk, raw, temporal_context)
     result: Pass2Result = await llm.structured(
         prompt,
         Pass2Result,
@@ -175,7 +265,15 @@ async def run_pass2(
                     f"Pass2 {entity_kind} id={entity.id!r} 引用了 chunk 外 utterance_ids: "
                     f"{sorted(invalid_ids)}"
                 )
-    return result
+    validated_commitments = [
+        _validate_commitment_deadline(
+            draft,
+            raw=raw,
+            temporal_context=temporal_context,
+        )
+        for draft in result.commitments
+    ]
+    return result.model_copy(update={"commitments": validated_commitments})
 
 
 __all__ = ["run_pass2"]

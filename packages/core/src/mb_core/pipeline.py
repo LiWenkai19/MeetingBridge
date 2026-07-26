@@ -61,9 +61,12 @@ output = await run_pipeline(raw_text=..., llm=fake)
 from __future__ import annotations
 
 import logging
+import re
 import time
 from dataclasses import dataclass
+from datetime import date
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from mb_core import __version__ as _MB_CORE_VERSION
 from mb_core.chunker import fallback_hard_split, to_l1_chunks, to_l2_chunks
@@ -75,6 +78,7 @@ from mb_core.passes.pass4_summary import run_pass4
 from mb_core.schemas import (
     Chunk,
     MeetingExtraction,
+    MeetingTemporalContext,
     Pass1Result,
     Pass2Result,
     Pass4Result,
@@ -94,6 +98,68 @@ _PASS1_CONFIDENCE_THRESHOLD = 0.6
 # raw 长度上限 (与 pass1/pass4 一致, 阶段二加分段并行)
 _PIPELINE_RAW_CHAR_LIMIT = 40_000
 
+_EXPLICIT_DATE_PATTERNS = (
+    re.compile(r"(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})"),
+    re.compile(r"(?P<year>\d{4})/(?P<month>\d{1,2})/(?P<day>\d{1,2})"),
+    re.compile(r"(?P<year>\d{4})年(?P<month>\d{1,2})月(?P<day>\d{1,2})[日号]"),
+)
+
+
+def _parse_explicit_calendar_date(expression: str) -> date | None:
+    """解析 ADR-009 白名单内的完整年月日；不推断年份或相对日期。"""
+    for pattern in _EXPLICIT_DATE_PATTERNS:
+        match = pattern.fullmatch(expression.strip())
+        if match is None:
+            continue
+        try:
+            return date(
+                int(match.group("year")),
+                int(match.group("month")),
+                int(match.group("day")),
+            )
+        except ValueError:
+            return None
+    return None
+
+
+def _resolve_temporal_context(
+    raw: RawTranscript,
+    pass1: Pass1Result,
+    *,
+    timezone_name: str,
+) -> MeetingTemporalContext:
+    """单点解析 canonical meeting date；导入/持久化时间不参与。"""
+    timezone = ZoneInfo(timezone_name)
+    if raw.meta.started_at is not None:
+        return MeetingTemporalContext(
+            meeting_date=raw.meta.started_at.astimezone(timezone).date(),
+            source="source_started_at",
+            timezone_name=timezone_name,
+            source_expression=None,
+        )
+    if pass1.meeting_date is not None and pass1.meeting_date_expression is not None:
+        expression = pass1.meeting_date_expression
+        occurs = any(expression in utterance.text for utterance in raw.utterances)
+        parsed = _parse_explicit_calendar_date(expression)
+        if occurs and parsed == pass1.meeting_date:
+            return MeetingTemporalContext(
+                meeting_date=parsed,
+                source="transcript_inferred",
+                timezone_name=timezone_name,
+                source_expression=expression,
+            )
+        _log.warning(
+            "pipeline.meeting_date_rejected meeting_id=%s reason=%s",
+            raw.meeting_id,
+            "not_in_transcript" if not occurs else "parse_mismatch",
+        )
+    return MeetingTemporalContext(
+        meeting_date=None,
+        source="unknown",
+        timezone_name=timezone_name,
+        source_expression=None,
+    )
+
 
 @dataclass(frozen=True)
 class PipelineOutput:
@@ -107,6 +173,7 @@ class PipelineOutput:
 
     extraction: MeetingExtraction
     raw: RawTranscript
+    temporal_context: MeetingTemporalContext
     l1_chunks: list[Chunk]
     l2_chunks: list[Chunk]
 
@@ -135,6 +202,7 @@ async def run_pipeline(
     *,
     adapter: IngestionAdapter | None = None,
     model: str | None = None,
+    meeting_timezone: str = "Asia/Shanghai",
     progress_callback: Any | None = None,
 ) -> PipelineOutput:
     """架构 §3.1 数据流的顶层 Pipeline。
@@ -194,13 +262,37 @@ async def run_pipeline(
         raw.meeting_id, len(l1_chunks),
     )
 
-    # ─── Step 3: L2 分段决策 (独白 / Pass1 / 启发式兜底) ────────────
+    # ─── Step 3: Pass1 元数据 + L2 分段决策 ───────────────────────
     unique_speakers = {u.speaker.display_name for u in raw.utterances}
-    pass1_result: Pass1Result | None = None
     l2_chunks: list[Chunk] = []
+    estimated_l2_count = max(3, len(raw.utterances) // 5)
+    chunk_id_pool = [
+        make_chunk_id_l2(raw.meeting_id, i)
+        for i in range(1, estimated_l2_count + 1)
+    ]
+    pass1_succeeded = False
+    if progress_callback is not None:
+        progress_callback("pass1", "正在执行 Pass1 分段与元数据抽取…")
+    try:
+        pass1_result = await run_pass1(
+            raw,
+            llm,
+            chunk_id_pool=chunk_id_pool,
+            model=model,
+            timezone_name=meeting_timezone,
+        )
+        pass1_succeeded = True
+    except Exception as exc:  # noqa: BLE001
+        _log.warning(
+            "pipeline.pass1_failed meeting_id=%s %s: %s; falling back",
+            raw.meeting_id,
+            type(exc).__name__,
+            exc,
+        )
+        pass1_result = _build_placeholder_pass1(raw)
 
     if len(unique_speakers) == 1:
-        # 独白场景 (含全 unknown speaker fallback 场景): 走 fallback_hard_split, 不调 Pass1
+        # ADR-009: 独白也运行 Pass1 取标题/日期，但 L2 永远使用 hard split。
         sole_speaker = next(iter(unique_speakers))
         _log.info(
             "pipeline.monologue meeting_id=%s sole_speaker=%r "
@@ -208,45 +300,32 @@ async def run_pipeline(
             raw.meeting_id, sole_speaker, sole_speaker == "unknown",
         )
         l2_chunks = fallback_hard_split(raw.utterances, raw.meeting_id)
-    else:
-        # 多说话人: Pass1 LLM 分段, 低置信 / 失败 → 启发式兜底
-        if progress_callback is not None:
-            progress_callback("pass1", "正在执行 Pass1 分段…")
-        try:
-            # 预生成 chunk_id pool (粗估每 5 utterance 一个 L2)
-            estimated_l2_count = max(3, len(raw.utterances) // 5)
-            chunk_id_pool = [
-                make_chunk_id_l2(raw.meeting_id, i)
-                for i in range(1, estimated_l2_count + 1)
-            ]
-            pass1_result = await run_pass1(
-                raw, llm, chunk_id_pool=chunk_id_pool, model=model,
-            )
-            if pass1_result.confidence < _PASS1_CONFIDENCE_THRESHOLD:
-                _log.warning(
-                    "pipeline.pass1_low_confidence meeting_id=%s conf=%.3f < %.2f, "
-                    "falling back to to_l2_chunks heuristic",
-                    raw.meeting_id, pass1_result.confidence, _PASS1_CONFIDENCE_THRESHOLD,
-                )
-                l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
-            else:
-                # 从 Pass1ChunkDraft 组装完整 Chunk
-                l2_chunks = _assemble_l2_chunks_from_pass1(pass1_result, raw)
-                # 若 Pass1 有 chunks 但组装全跳过 (utterance_ids 全无效 / 全部 <2 条 / 全超长),
-                # 降级到 to_l2_chunks 启发式兜底 (避免 pass1.chunks 非空但 l2_chunks 空的悖论)
-                if not l2_chunks and pass1_result.chunks:
-                    _log.warning(
-                        "pipeline.pass1_drafts_all_skipped meeting_id=%s "
-                        "drafts=%d all invalid, falling back to to_l2_chunks",
-                        raw.meeting_id, len(pass1_result.chunks),
-                    )
-                    l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
-        except Exception as exc:  # noqa: BLE001
+    elif not pass1_succeeded or pass1_result.confidence < _PASS1_CONFIDENCE_THRESHOLD:
+        if pass1_succeeded:
             _log.warning(
-                "pipeline.pass1_failed meeting_id=%s %s: %s; falling back to heuristic",
-                raw.meeting_id, type(exc).__name__, exc,
+                "pipeline.pass1_low_confidence meeting_id=%s conf=%.3f < %.2f, "
+                "falling back to to_l2_chunks heuristic",
+                raw.meeting_id,
+                pass1_result.confidence,
+                _PASS1_CONFIDENCE_THRESHOLD,
+            )
+        l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
+    else:
+        l2_chunks = _assemble_l2_chunks_from_pass1(pass1_result, raw)
+        if not l2_chunks and pass1_result.chunks:
+            _log.warning(
+                "pipeline.pass1_drafts_all_skipped meeting_id=%s drafts=%d all invalid, "
+                "falling back to to_l2_chunks",
+                raw.meeting_id,
+                len(pass1_result.chunks),
             )
             l2_chunks = to_l2_chunks(raw.utterances, raw.meeting_id)
+
+    temporal_context = _resolve_temporal_context(
+        raw,
+        pass1_result,
+        timezone_name=meeting_timezone,
+    )
 
     _log.info(
         "pipeline.l2_chunks meeting_id=%s count=%d", raw.meeting_id, len(l2_chunks),
@@ -255,16 +334,20 @@ async def run_pipeline(
     # ─── Step 4: Pass2 chunk-level 遍历 ─────────────────────────
     if progress_callback is not None:
         progress_callback("pass2", f"正在抽取决策和承诺 ({len(l2_chunks)} 段)…")
-    pass2_result = await _run_pass2_across_chunks(l2_chunks, raw, llm, model=model)
+    pass2_result = await _run_pass2_across_chunks(
+        l2_chunks,
+        raw,
+        temporal_context,
+        llm,
+        model=model,
+    )
 
     # ─── Step 5: Pass4 全局摘要 ─────────────────────────────────
     if progress_callback is not None:
         progress_callback("pass4", "正在生成全局摘要…")
     pass4_result = await _run_pass4_safe(raw, llm, model=model)
 
-    # ─── Step 6: 组装 Pass1Result (若 Pass1 未成功或独白, 用兜底占位) ─
-    if pass1_result is None:
-        pass1_result = _build_placeholder_pass1(raw)
+    # ─── Step 6: Pass1 已在分段前组装（失败时使用占位结果） ────────
 
     # ─── Step 7: 组装 MeetingExtraction + PipelineOutput ─────────
     latency_s = (time.perf_counter_ns() - pipeline_start_ns) / 1e9
@@ -295,6 +378,7 @@ async def run_pipeline(
     return PipelineOutput(
         extraction=extraction,
         raw=raw,
+        temporal_context=temporal_context,
         l1_chunks=l1_chunks,
         l2_chunks=l2_chunks,
     )
@@ -374,6 +458,7 @@ def _assemble_l2_chunks_from_pass1(
 async def _run_pass2_across_chunks(
     l2_chunks: list[Chunk],
     raw: RawTranscript,
+    temporal_context: MeetingTemporalContext,
     llm: Any,
     *,
     model: str | None,
@@ -395,7 +480,13 @@ async def _run_pass2_across_chunks(
     seen_commitment_ids: set[str] = set()
     for chunk in l2_chunks:
         try:
-            p2 = await run_pass2(chunk, raw, llm, model=model)
+            p2 = await run_pass2(
+                chunk,
+                raw,
+                temporal_context,
+                llm,
+                model=model,
+            )
         except Exception as exc:  # noqa: BLE001
             _log.warning(
                 "pipeline.pass2_chunk_failed chunk_id=%s %s: %s",
@@ -462,7 +553,8 @@ def _build_placeholder_pass1(raw: RawTranscript) -> Pass1Result:
     return Pass1Result(
         meeting_id=raw.meeting_id,
         title=raw.meta.title or "(untitled meeting)",
-        meeting_date=raw.meta.started_at,
+        meeting_date=None,
+        meeting_date_expression=None,
         participants=[],
         agenda=[],
         chunks=[],

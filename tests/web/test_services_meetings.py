@@ -55,6 +55,11 @@ def test_list_and_detail_hide_non_ready(tmp_path, pipeline_output) -> None:
         assert len(detail.utterances) == 4
         assert len(detail.decisions) == 1
         assert len(detail.commitments) == 1
+        # Pass4 摘要持久化断言
+        assert isinstance(detail.meeting_summary, str)
+        assert len(detail.meeting_summary) >= 300
+        assert len(detail.tldr) == 3
+        assert all(isinstance(item, str) and len(item) > 0 for item in detail.tldr)
     finally:
         close_database(conn)
 

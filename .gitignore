@@ -57,6 +57,9 @@ htmlcov/
 
 # 模型权重
 *.bin
+
+# Claude Code 工作目录 (临时 worktree，不提交)
+.claude/
 *.safetensors
 *.pt
 *.onnx

@@ -113,6 +113,11 @@ def main() -> None:
                     if ev.phase == "error":
                         status.update(label=f"失败：{ev.message}", state="error")
                         st.error(ev.message)
+                        if "需要先执行恢复" in ev.message:
+                            st.warning(
+                                "该会议此前因异常未完成持久化。"
+                                "可前往**会议列表**页面对该会议执行重置后重新导入。"
+                            )
                         break
                     if ev.phase == "done":
                         status.update(label=f"完成：{ev.message}", state="complete")

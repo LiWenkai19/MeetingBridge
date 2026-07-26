@@ -112,7 +112,8 @@ import logging
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
+import json
 from typing import Final, Literal, TypeAlias, cast
 
 from mb_core.pipeline import PipelineOutput
@@ -277,32 +278,35 @@ def _insert_meeting_row(
     output: PipelineOutput,
     project_id: str | None,
 ) -> None:
-    """从 PipelineOutput 里的 raw / extraction.pass1 提取 meeting 元信息插入 meetings 表.
-
-    - `title`: 直接用 pass1.title (Pass1Result.title `min_length=1` 保证非空, 无需
-      fallback; Pipeline 层若走 placeholder pass1 会写 "未知会议" 字样).
-    - `started_at`: raw.meta.started_at (Pydantic AwareDatetime → ISO ms).
-    - `source`: raw.source.platform (adapter 标识).
-    - `raw_path`: raw.source.raw_payload_ref (原文落盘路径, 通常 None).
-    """
     raw = output.raw
     ext = output.extraction
-
+    tctx = output.temporal_context
     started_at_sql = (
         dt_to_sql(raw.meta.started_at) if raw.meta.started_at is not None else None
     )
-
+    meeting_date_sql = (
+        tctx.meeting_date.isoformat() if tctx.meeting_date is not None else None
+    )
     conn.execute(
-        "INSERT INTO meetings (id, project_id, title, started_at, source, raw_path, status) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO meetings "
+        "(id, project_id, title, started_at, source, raw_path, status, "
+        " meeting_date, meeting_date_source, meeting_timezone, meeting_date_expression,"
+        " meeting_summary, tldr_json) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         (
             raw.meeting_id,
             project_id,
-            ext.pass1.title,  # Pass1Result.title min_length=1, 无需 fallback
+            ext.pass1.title,
             started_at_sql,
             raw.source.platform,
             raw.source.raw_payload_ref,
             "ingested",
+            meeting_date_sql,
+            tctx.source,
+            tctx.timezone_name,
+            tctx.source_expression,
+            ext.pass4.meeting_summary,
+            json.dumps(ext.pass4.tldr, ensure_ascii=False, separators=(",", ":")),
         ),
     )
 
@@ -476,9 +480,9 @@ def _insert_commitments(
     conn.executemany(
         "INSERT INTO commitments "
         "(id, meeting_id, owner_participant_id, content, due_date, current_state, "
-        " confidence, quote, supporting_utterance_ids, source_utterance_id) "
+        " confidence, quote, supporting_utterance_ids, source_utterance_id, deadline_expression) "
         "VALUES (:id, :meeting_id, :owner_participant_id, :content, :due_date, :current_state, "
-        " :confidence, :quote, :supporting_utterance_ids, :source_utterance_id)",
+        " :confidence, :quote, :supporting_utterance_ids, :source_utterance_id, :deadline_expression)",
         rows,
     )
 
@@ -615,13 +619,82 @@ def insert_meeting(
     _log.info("sqlite_repo.insert_meeting.done meeting_id=%s", meeting_id)
 
 
+def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
+    """事务式级联删除一场会议的所有 SQLite 数据。
 
-# ─── Task 24: 只读返回类型 ─────────────────────────────────────
+    仅允许删除 `ingested` 或 `failed` 状态的会议；`ready` 会议拒绝删除 (raise ValueError)。
+    不存在该 meeting_id 时静默 no-op (幂等)。
+
+    删除顺序 (FK 依赖逆序):
+        1. state_transitions  (引用 commitments + meetings)
+        2. commitments        (引用 meetings + participants + utterances)
+        3. decisions          (引用 meetings + decisions 自引用)
+        4. utterances_fts     (external-content 索引，先删再删主表)
+        5. utterances         (引用 meetings + participants)
+        6. participants       (引用 meetings)
+        7. meetings
+    """
+    record = get_meeting(conn, meeting_id)
+    if record is None:
+        return  # 幂等
+    if record.status == "ready":
+        raise ValueError(
+            f"delete_meeting 拒绝删除 status=ready 的会议, meeting_id={meeting_id!r}"
+        )
+    if record.status not in ("ingested", "failed"):
+        raise ValueError(
+            f"delete_meeting 仅接受 ingested/failed, "
+            f"收到 status={record.status!r}, meeting_id={meeting_id!r}"
+        )
+    try:
+        conn.execute("BEGIN")
+        conn.execute(
+            "DELETE FROM state_transitions WHERE commitment_id IN "
+            "(SELECT id FROM commitments WHERE meeting_id = ?)",
+            (meeting_id,),
+        )
+        conn.execute(
+            "DELETE FROM state_transitions WHERE evidence_meeting_id = ?",
+            (meeting_id,),
+        )
+        conn.execute(
+            "DELETE FROM commitments WHERE meeting_id = ?", (meeting_id,)
+        )
+        conn.execute(
+            "DELETE FROM decisions WHERE meeting_id = ?", (meeting_id,)
+        )
+        conn.execute(
+            "DELETE FROM utterances_fts WHERE rowid IN "
+            "(SELECT rowid FROM utterances WHERE meeting_id = ?)",
+            (meeting_id,),
+        )
+        conn.execute(
+            "DELETE FROM utterances WHERE meeting_id = ?", (meeting_id,)
+        )
+        conn.execute(
+            "DELETE FROM participants WHERE meeting_id = ?", (meeting_id,)
+        )
+        conn.execute(
+            "DELETE FROM meetings WHERE id = ?", (meeting_id,)
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        _log.error(
+            "sqlite_repo.delete_meeting.rollback meeting_id=%s error=%s",
+            meeting_id, type(exc).__name__,
+        )
+        raise
+
+    _log.info("sqlite_repo.delete_meeting.done meeting_id=%s status=%s", meeting_id, record.status)
+
+
+# ─── Task 24
 
 
 @dataclass(frozen=True, slots=True)
 class MeetingRecord:
-    """meetings 表的轻量只读投影.
+    """meetings 表的轻量只读投影。
 
     不复刻一个新的 Pydantic domain model: `MeetingExtraction` 是 LLM 分析结果,
     `RawTranscript` 是摄入结果, 二者都不等价于数据库 meetings 行. 本类型只承载
@@ -636,6 +709,12 @@ class MeetingRecord:
     raw_path: str | None
     status: MeetingIngestStatus
     created_at: datetime
+    meeting_date: date | None
+    meeting_date_source: str
+    meeting_timezone: str | None
+    meeting_date_expression: str | None
+    meeting_summary: str | None
+    tldr: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -746,6 +825,7 @@ def _validate_status_filter(
 def _row_to_meeting(row: sqlite3.Row) -> MeetingRecord:
     """meetings sqlite3.Row → MeetingRecord; SQL 时间列统一经 mapper 解析。"""
     started_at_raw = row["started_at"]
+    meeting_date_raw = row["meeting_date"] if "meeting_date" in row.keys() else None
     return MeetingRecord(
         id=row["id"],
         project_id=row["project_id"],
@@ -755,6 +835,16 @@ def _row_to_meeting(row: sqlite3.Row) -> MeetingRecord:
         raw_path=row["raw_path"],
         status=_validate_ingest_status("meetings.status", row["status"]),
         created_at=sql_to_dt(row["created_at"]),
+        meeting_date=(
+            date.fromisoformat(meeting_date_raw) if meeting_date_raw else None
+        ),
+        meeting_date_source=row["meeting_date_source"] or "unknown",
+        meeting_timezone=row["meeting_timezone"] or None,
+        meeting_date_expression=row["meeting_date_expression"] or None,
+        meeting_summary=row["meeting_summary"] or None,
+        tldr=tuple(
+            json.loads(row["tldr_json"])
+        ) if row["tldr_json"] else (),
     )
 
 
@@ -826,7 +916,9 @@ def get_meeting(conn: sqlite3.Connection, meeting_id: str) -> MeetingRecord | No
     """
     row = _execute_row(
         conn,
-        "SELECT id, project_id, title, started_at, source, raw_path, status, created_at "
+        "SELECT id, project_id, title, started_at, source, raw_path, status, created_at, "
+        " meeting_date, meeting_date_source, meeting_timezone, meeting_date_expression, "
+        " meeting_summary, tldr_json "
         "FROM meetings WHERE id = ?",
         (meeting_id,),
     )
@@ -847,11 +939,16 @@ def list_meetings(
     专项筛选若 UI 需要，后续加 `unassigned_only=True` 显式参数，不复用 None 双重语义。
     ingest/reconcile 页面可显式传 `statuses=("ingested", "failed")` 查看非 ready 行。
 
-    排序: `COALESCE(started_at, created_at) DESC, id DESC` 保证同时间稳定分页。
+    排序: 已知 meeting_date 优先，同组内再用 created_at DESC + id DESC 稳定分页。
+    created_at 不作为业务日期展示。
     """
     _validate_page(limit=limit, offset=offset)
     normalized_statuses = _validate_status_filter(statuses)
-    columns = "id, project_id, title, started_at, source, raw_path, status, created_at"
+    columns = (
+        "id, project_id, title, started_at, source, raw_path, status, created_at, "
+        "meeting_date, meeting_date_source, meeting_timezone, meeting_date_expression, "
+        "meeting_summary, tldr_json"
+    )
     status_placeholders = ", ".join("?" for _ in normalized_statuses)
     predicates = [f"status IN ({status_placeholders})"]
     params: list[object] = [*normalized_statuses]
@@ -862,7 +959,8 @@ def list_meetings(
     rows = _execute_rows(
         conn,
         f"SELECT {columns} FROM meetings WHERE {' AND '.join(predicates)} "  # noqa: S608
-        "ORDER BY julianday(COALESCE(started_at, created_at)) DESC, id DESC "
+        "ORDER BY meeting_date IS NULL ASC, meeting_date DESC, "
+        "created_at DESC, id DESC "
         "LIMIT ? OFFSET ?",
         tuple(params),
     )

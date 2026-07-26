@@ -91,10 +91,13 @@ _PASS1_RAW_CHAR_LIMIT = 40_000
 _PASS1_PROMPT_TEMPLATE = """\
 你是会议分析助手。请分析以下会议转写, 输出严格符合 schema 的 JSON:
 
-- **元信息 (meeting_id / title / meeting_date)**:
+- **元信息 (meeting_id / title / meeting_date / meeting_date_expression)**:
   - meeting_id 原样复用输入值 `{meeting_id}`
   - title 从议程归纳一句 (<=500 字符)
-  - meeting_date 若转写内无明确日期填 null
+  - meeting_date 只能从转写中明确出现的完整年月日提取，JSON date 格式 `YYYY-MM-DD`
+  - meeting_date_expression 必须逐字复制支持该日期的最小原文片段
+  - 若没有含年份的明确日期，两个字段都填 null；禁止用“今天”、导入时间或当前年份猜测
+  - 来源 started_at（若有）仅作为可信上下文；最终优先级由 Pipeline 决定
 - **参会人 (participants)**: 每人一条 {{name, role, aliases}}
 - **议程 (agenda)**: 每条 {{topic, chunk_ids}}, chunk_ids 引用下方 chunks
 - **分段 (chunks)**: 每段一条 Pass1ChunkDraft {{chunk_id, level="L2", utterance_ids, topic}};
@@ -109,6 +112,8 @@ _PASS1_PROMPT_TEMPLATE = """\
 - meeting_id: {meeting_id}
 - 总 utterance 数: {utterance_count}
 - 语言 (adapter 检测): {language}
+- 来源 started_at: {source_started_at}
+- 会议默认时区: {timezone_name}
 
 ## 转写内容
 
@@ -122,7 +127,12 @@ _PASS1_PROMPT_TEMPLATE = """\
 """
 
 
-def _build_pass1_prompt(raw: RawTranscript, chunk_id_pool: list[str]) -> str:
+def _build_pass1_prompt(
+    raw: RawTranscript,
+    chunk_id_pool: list[str],
+    *,
+    timezone_name: str,
+) -> str:
     """构造 Pass1 prompt (W1 占位版)。
 
     - `utterances_block`: 逐行 `[<utterance_id>] <speaker>: <text>` 让 LLM 引用 utterance_id
@@ -154,6 +164,10 @@ def _build_pass1_prompt(raw: RawTranscript, chunk_id_pool: list[str]) -> str:
         meeting_id=raw.meeting_id,
         utterance_count=len(raw.utterances),
         language=raw.meta.language,
+        source_started_at=(
+            raw.meta.started_at.isoformat() if raw.meta.started_at is not None else "unknown"
+        ),
+        timezone_name=timezone_name,
         utterances_block=utterances_block,
         chunk_id_pool_block=chunk_id_pool_block,
     )
@@ -165,6 +179,7 @@ async def run_pass1(
     *,
     chunk_id_pool: list[str] | None = None,
     model: str | None = None,
+    timezone_name: str = "Asia/Shanghai",
 ) -> Pass1Result:
     """架构 §4.3 line 262-266: Pass1 = 分段 + 参会人。
 
@@ -203,7 +218,11 @@ async def run_pass1(
             f" Pipeline 应走启发式兜底 to_l2_chunks 代替 Pass1"
         )
 
-    prompt = _build_pass1_prompt(raw, chunk_id_pool or [])
+    prompt = _build_pass1_prompt(
+        raw,
+        chunk_id_pool or [],
+        timezone_name=timezone_name,
+    )
     result: Pass1Result = await llm.structured(
         prompt,
         Pass1Result,

@@ -432,6 +432,7 @@ def test_chunk_content_must_match_raw(
     bad_output = PipelineOutput(
         extraction=pipeline_output.extraction,
         raw=pipeline_output.raw,
+        temporal_context=pipeline_output.temporal_context,
         l1_chunks=[bad_l1, *pipeline_output.l1_chunks[1:]],
         l2_chunks=pipeline_output.l2_chunks,
     )

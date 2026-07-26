@@ -33,6 +33,7 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -110,6 +111,11 @@ class Settings(BaseSettings):
     # ── 成本 guardrail (架构 §4.3 line 284) ──────────────────────
     monthly_budget_usd: float = Field(default=20.0, ge=0.0)
 
+    # ── 时间语义 (ADR-009) ──────────────────────────────────────
+    # 未带精确时区的会议日期/deadline 语义按此 IANA timezone 解释；Web ingest 将其
+    # 显式传给 Pipeline 并随会议持久化，避免后续修改全局设置改变历史结果。
+    default_meeting_timezone: str = Field(default="Asia/Shanghai")
+
     # ── 校验器 ────────────────────────────────────────────────────
     @field_validator("data_root", mode="after")
     @classmethod
@@ -128,6 +134,18 @@ class Settings(BaseSettings):
                     f"会导致 SQLite/ChromaDB 文件锁冲突。请改用非同步的本地路径 "
                     f"(推荐 D:\\meetingbridge-data)。"
                 )
+        return v
+
+    @field_validator("default_meeting_timezone", mode="after")
+    @classmethod
+    def _check_default_meeting_timezone(cls, v: str) -> str:
+        """ADR-009: 默认会议时区必须是可解析的 IANA timezone。"""
+        try:
+            ZoneInfo(v)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"default_meeting_timezone={v!r} 不是有效 IANA timezone"
+            ) from exc
         return v
 
 

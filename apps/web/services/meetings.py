@@ -39,6 +39,21 @@ def list_ready_meetings(
         )
 
 
+def list_stuck_meetings(
+    conn: sqlite3.Connection,
+    *,
+    lock: threading.RLock,
+) -> list[MeetingRecord]:
+    """Return meetings that are stuck in `ingested` or `failed` status and need recovery."""
+    with lock:
+        return _list_meetings(
+            conn,
+            statuses=("ingested", "failed"),
+            limit=200,
+            offset=0,
+        )
+
+
 def get_meeting_detail(
     conn: sqlite3.Connection,
     meeting_id: str,
@@ -55,4 +70,6 @@ def get_meeting_detail(
             utterances=get_utterances_by_meeting(conn, meeting_id),
             decisions=get_decisions_by_meeting(conn, meeting_id),
             commitments=get_commitments_by_meeting(conn, meeting_id),
+            meeting_summary=record.meeting_summary,
+            tldr=record.tldr,
         )

@@ -34,7 +34,12 @@ async def test_pass2_rejects_citation_outside_chunk(
     bad_fake = make_fake_llm(structured_responses=[bad_result])
 
     with pytest.raises(ValueError, match="chunk 外 utterance_ids"):
-        await run_pass2(chunk, output.raw, bad_fake)
+        await run_pass2(
+            chunk,
+            output.raw,
+            output.temporal_context,
+            bad_fake,
+        )
 
 
 async def test_pass2_rejects_entity_from_other_meeting(
@@ -65,6 +70,7 @@ async def test_pass2_rejects_entity_from_other_meeting(
         await run_pass2(
             output.l2_chunks[0],
             output.raw,
+            output.temporal_context,
             make_fake_llm(structured_responses=[bad_result]),
         )
 
@@ -99,6 +105,7 @@ async def test_pass1_assembly_rejects_any_missing_utterance(
         meeting_id=meeting_id,
         title="bad",
         meeting_date=None,
+        meeting_date_expression=None,
         participants=pass1.participants,
         agenda=[],
         chunks=[draft],

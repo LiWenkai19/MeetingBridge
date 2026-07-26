@@ -113,9 +113,59 @@ mapping 集中在下一 Task 的 `mb_storage.mappers`. 已知需 mapping:
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 from pathlib import Path
 from typing import Final
+
+_log = logging.getLogger(__name__)
+
+
+DEFAULT_DB_FILENAME: Final[str] = "meetingbridge.db"
+
+
+_ADD_COL_RE = re.compile(
+    r"ALTER\s+TABLE\s+(?P<table>\w+)\s+ADD\s+(?:COLUMN\s+)?(?P<column>\w+)",
+    re.IGNORECASE,
+)
+
+# 3.35 (2021-03) 是"FTS5 + WAL + 事务里创建虚表"的稳妥基线. Python 3.11+ 官方
+# wheel 附带的 sqlite 全部 >= 3.40, 但 conda / 老 Windows Store Python / 精简发行版
+# 可能落到 3.6.x, 需要前置 fail-fast.
+MIN_SQLITE_VERSION: Final[tuple[int, int, int]] = (3, 35, 0)
+
+# ADR-009 时间语义 schema 版本号。每次 schema 变更递增 1，迁移自动补差。
+_SCHEMA_VERSION: Final[int] = 2
+
+
+# ─── version ║ upgrade <function> ──────────────────────────────
+_MIGRATIONS: Final[dict[int, str]] = {
+    1: """\
+ALTER TABLE meetings ADD COLUMN meeting_date TEXT;
+ALTER TABLE meetings ADD COLUMN meeting_date_source TEXT NOT NULL DEFAULT 'unknown';
+ALTER TABLE meetings ADD COLUMN meeting_timezone TEXT;
+ALTER TABLE meetings ADD COLUMN meeting_date_expression TEXT;
+ALTER TABLE commitments ADD COLUMN deadline_expression TEXT;
+
+-- 回填已有源时刻的旧行
+UPDATE meetings
+   SET meeting_date      = substr(started_at, 1, 10),
+       meeting_date_source = 'source_started_at',
+       meeting_timezone    = 'UTC'
+ WHERE started_at IS NOT NULL;
+""",
+    2: """\
+ALTER TABLE meetings ADD COLUMN meeting_summary TEXT;
+ALTER TABLE meetings ADD COLUMN tldr_json TEXT NOT NULL DEFAULT '[]';
+""",
+}
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    if not rows:
+        return False
+    return any(row[1].upper() == column.upper() for row in rows)
 
 __all__ = [
     "DEFAULT_DB_FILENAME",
@@ -169,6 +219,8 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
     )
     """,
     # 2. meetings — FK projects. project_id nullable: W2 允许无项目会议.
+    # ADR-009 增加 meeting_date/date_source/timezone/expression 四列.
+    # Task 33 增加 meeting_summary/tldr_json 两列.
     """
     CREATE TABLE IF NOT EXISTS meetings (
         id          TEXT PRIMARY KEY,
@@ -177,9 +229,13 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
         started_at  TEXT,
         source      TEXT,
         raw_path    TEXT,
-        -- Task 27 durable ingest state: ingested | ready | failed.
-        -- Runtime validation/CAS lives in sqlite_repo; no CHECK is added without a migration path.
         status      TEXT NOT NULL DEFAULT 'ingested',
+        meeting_date              TEXT,
+        meeting_date_source       TEXT NOT NULL DEFAULT 'unknown',
+        meeting_timezone          TEXT,
+        meeting_date_expression   TEXT,
+        meeting_summary           TEXT,
+        tldr_json                 TEXT NOT NULL DEFAULT '[]',
         created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         FOREIGN KEY (project_id) REFERENCES projects(id)
     )
@@ -243,6 +299,7 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
     # 7. commitments — ADR-006 补齐架构漂移: 加 supporting_utterance_ids/quote/
     # confidence 三列. current_state CHECK 4 值. source_utterance_id 保留作 UI 主要
     # 溯源锚 (mapper 层从 utterance_ids[0] 填). ON DELETE SET NULL 让删原句时承诺保留.
+    # ADR-009 deadline_expression 列.
     f"""
     CREATE TABLE IF NOT EXISTS commitments (
         id                          TEXT PRIMARY KEY,
@@ -255,6 +312,7 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
         quote                       TEXT NOT NULL,
         supporting_utterance_ids    TEXT NOT NULL,
         source_utterance_id         TEXT,
+        deadline_expression         TEXT,
         last_checked_at             TEXT,
         created_at                  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
         FOREIGN KEY (meeting_id) REFERENCES meetings(id) ON DELETE CASCADE,
@@ -315,7 +373,7 @@ def apply_pragmas(conn: sqlite3.Connection) -> None:
 
 
 def initialize_schema(conn: sqlite3.Connection) -> None:
-    """在已打开连接上顺序执行所有 DDL 语句 (IF NOT EXISTS 幂等).
+    """在已打开连接上顺序执行所有 DDL 语句 (IF NOT EXISTS 幂等), 然后跑迁移。
 
     **显式事务包裹**: Python stdlib sqlite3 在默认 isolation_level="" 下不为 DDL
     隐式 BEGIN, 因此 `with conn:` 无 commit/rollback 语义. 本函数用显式
@@ -332,10 +390,39 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.execute("BEGIN")
         for ddl in _DDL_STATEMENTS:
             conn.execute(ddl)
+        _run_migrations(conn)
         conn.commit()
     except Exception:
         conn.rollback()
         raise
+
+
+def _run_migrations(conn: sqlite3.Connection) -> None:
+    """从 `PRAGMA user_version` 起按序完成未跑的迁移。带 column_exists 幂等保护。"""
+    current = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if current > _SCHEMA_VERSION:
+        raise RuntimeError(
+            f"数据库 schema v{current} 高于当前代码 v{_SCHEMA_VERSION}，"
+            "请升级 mb-storage 或迁移数据后重建。"
+        )
+    for version in range(current + 1, _SCHEMA_VERSION + 1):
+        sql = _MIGRATIONS.get(version)
+        if sql is None:
+            raise RuntimeError(f"缺少迁移 v{version} 的 SQL")
+        for statement in sql.split(";"):
+            statement = statement.strip()
+            if not statement:
+                continue
+            upper = statement.upper()
+            if upper.startswith("ALTER TABLE ") and "ADD COLUMN" in upper:
+                m = _ADD_COL_RE.match(statement)
+                if m is not None:
+                    table = m.group("table")
+                    column = m.group("column")
+                    if _column_exists(conn, table, column):
+                        continue  # 幂等：列已经存在
+            conn.execute(statement)
+        conn.execute(f"PRAGMA user_version = {version}")
 
 
 # ─── 顶层入口 ───────────────────────────────────────────────────

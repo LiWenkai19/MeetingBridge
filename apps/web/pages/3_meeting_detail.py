@@ -50,10 +50,23 @@ def main() -> None:
     with tab3:
         for c in detail.commitments:
             with st.container(border=True):
-                st.markdown(f"**{c.owner}** → {c.action}")
+                cmt = c.commitment
+                st.markdown(f"**{cmt.owner}** → {cmt.action}")
                 st.caption(
-                    f"截止: {c.deadline or '未指定'} · 置信: {c.confidence:.2f}"
+                    f"截止: {cmt.deadline or '未指定'} · 置信: {cmt.confidence:.2f}"
                 )
+
+    # ── 底部全局摘要 (架构 §4.7 line 448) ──
+    st.divider()
+    if detail.tldr:
+        st.subheader("TL;DR")
+        for item in detail.tldr:
+            st.markdown(f"- {item}")
+    if detail.meeting_summary:
+        st.subheader("全文摘要")
+        st.markdown(detail.meeting_summary)
+    elif not detail.tldr:
+        st.caption("旧数据未保存摘要（Pass4 尚未持久化时产生的记录）。")
 
 
 if __name__ == "__main__":

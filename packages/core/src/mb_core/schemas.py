@@ -30,8 +30,10 @@ Pydantic v2 用法约定:
 
 from __future__ import annotations
 
+from datetime import date
 from types import MappingProxyType
 from typing import Annotated, Any, Literal, TypeAlias
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import (
     AwareDatetime,
@@ -593,8 +595,11 @@ class Pass1Result(MBBaseModel):
 
     - `meeting_id`: 冗余但必填,方便 Pass1 输出独立落盘时能自证。
     - `title`: Pass1 从 utterance 内容 + platform_summary 归纳的会议标题。
-    - `meeting_date`: 若能从 utterance 内容抽 (例 "咱们今天 10 月 8 号开这个会") 则填,
-      否则同 MeetingMeta.started_at 或 None。
+    - `meeting_date`: 仅在 utterance 含可验证的完整年月日时填写日历日期；否则 None。
+      来源 `MeetingMeta.started_at` 的日期由 Pipeline 组装 `MeetingTemporalContext`，不要求
+      LLM 重复推断。
+    - `meeting_date_expression`: transcript 中支持 meeting_date 的最小原文片段；二者须同时
+      为值或同时为 null，Pipeline 还会做 substring + 确定性日期复核。
     - `participants`: 归纳的参会人清单;LLM 无法归纳时传 `[]`。
     - `agenda`: 议程条目;LLM 无议程结构时传 `[]`。
     - `chunks`: Pass1 分段结果 **(轻量草稿, Pipeline 层组装完整 Chunk)**;
@@ -605,12 +610,57 @@ class Pass1Result(MBBaseModel):
 
     meeting_id: str = Field(..., pattern=MEETING_ID_PATTERN)
     title: str = Field(..., min_length=1, max_length=500)
-    meeting_date: AwareDatetime | None = Field(default=None)
+    meeting_date: date | None = Field(default=None)
+    meeting_date_expression: str | None = Field(default=None, min_length=1, max_length=200)
     participants: list[Participant] = Field(...)
     agenda: list[AgendaItem] = Field(...)
     chunks: list[Pass1ChunkDraft] = Field(...)
     language: Lang = Field(...)
     confidence: float = Field(..., ge=0.0, le=1.0)
+
+    @model_validator(mode="after")
+    def _validate_meeting_date_expression_pair(self) -> Pass1Result:
+        if (self.meeting_date is None) != (self.meeting_date_expression is None):
+            raise ValueError(
+                "meeting_date 与 meeting_date_expression 必须同时有值或同时为 null"
+            )
+        return self
+
+
+MeetingDateSource: TypeAlias = Literal[
+    "source_started_at", "transcript_inferred", "unknown"
+]
+
+
+class MeetingTemporalContext(MBBaseModel):
+    """ADR-009: Pipeline 单点解析的会议日历日期及其来源。"""
+
+    meeting_date: date | None = Field(default=None)
+    source: MeetingDateSource = Field(...)
+    timezone_name: str = Field(..., min_length=1, max_length=128)
+    source_expression: str | None = Field(default=None, min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _validate_temporal_context(self) -> MeetingTemporalContext:
+        try:
+            ZoneInfo(self.timezone_name)
+        except (ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"timezone_name={self.timezone_name!r} 不是有效 IANA timezone"
+            ) from exc
+        if self.source == "unknown":
+            if self.meeting_date is not None or self.source_expression is not None:
+                raise ValueError("unknown 时间来源要求 meeting_date/source_expression 均为 null")
+        elif self.source == "source_started_at":
+            if self.meeting_date is None or self.source_expression is not None:
+                raise ValueError(
+                    "source_started_at 要求 meeting_date 有值且 source_expression 为 null"
+                )
+        elif self.meeting_date is None or self.source_expression is None:
+            raise ValueError(
+                "transcript_inferred 要求 meeting_date/source_expression 均有值"
+            )
+        return self
 
 
 # ─────────────────────────────────────────────────────────────────────
@@ -670,6 +720,7 @@ class CommitmentDraft(MBBaseModel):
     owner: str = Field(..., min_length=1, max_length=200)
     action: str = Field(..., min_length=1, max_length=1000)
     deadline: AwareDatetime | None = Field(default=None)
+    deadline_expression: str | None = Field(default=None, min_length=1, max_length=200)
     utterance_ids: list[UtteranceId] = Field(..., min_length=1)
     quote: str = Field(..., min_length=1, max_length=2000)
     confidence: float = Field(..., ge=0.0, le=1.0)
@@ -683,9 +734,10 @@ class Commitment(MBBaseModel):
     - `owner`: 承诺方 (**必须**在 Pass1.participants 名字/别名内,Pass2 校验器 W2 落地);
       W1 用 str 名字,W2+ 消歧后 SQL 表额外落 owner_participant_id 外键 (schema 不变)。
     - `action`: 承诺内容 (动词开头,例"张三下周三前提交测试报告")。
-    - `deadline`: 承诺 deadline (UTC, tz-aware);Pass2 从"下周三"这类相对时间归一化。
-      **归一化基准**: MeetingMeta.started_at (若为空,以 SourceInfo.fetched_at 为准);
-      Pipeline 层实现,基准来源写进 LLMCallTrace.metadata 供 debug 回溯。
+    - `deadline`: 已安全解析的 UTC tz-aware deadline。相对表达仅在 Pipeline 有可信会议日期
+      与显式时区时允许解析；禁止使用 SourceInfo.fetched_at 或导入时刻补全。
+    - `deadline_expression`: 被引用 utterance 中的最小时间原文。无法安全解析时保留该字段，
+      deadline 为 None，供 UI/后续人工校正使用。
       **SQL 列名 mapping**: storage 层写入 SQL `commitments.due_date` (见 ADR-003)。
     - `utterance_ids`: 同 Decision.utterance_ids 硬约束 (只 L1)。
     - `quote`: 允许意译。
@@ -700,6 +752,7 @@ class Commitment(MBBaseModel):
     owner: str = Field(..., min_length=1, max_length=200)
     action: str = Field(..., min_length=1, max_length=1000)
     deadline: AwareDatetime | None = Field(default=None)
+    deadline_expression: str | None = Field(default=None, min_length=1, max_length=200)
     utterance_ids: list[UtteranceId] = Field(..., min_length=1)
     quote: str = Field(..., min_length=1, max_length=2000)
     confidence: float = Field(..., ge=0.0, le=1.0)
@@ -794,7 +847,8 @@ class RetrievedChunk(MBBaseModel):
       因为 retrieval 返回混合 L1/L2。
     - `meeting_id`: 冗余,给 UI 快速渲染无需回查。
     - `meeting_title`: 冗余同上。
-    - `meeting_date`: 会议日期 (UTC, tz-aware);用于时间衰减权重展示。
+    - `meeting_date`: canonical 会议日历日期；未知时为 None，禁止用导入时间冒充。
+      用于时间衰减权重展示。
     - `speaker`: 主说话人 display_name (L2 时取首发言人;若涉及多人 UI 需另查)。
     - `text`: chunk 文本 (用于 UI 直接展示,免二次查询)。
     - `dense_score` / `bm25_score`: 两路检索的原始分数;None 表示该路未召回。
@@ -806,7 +860,7 @@ class RetrievedChunk(MBBaseModel):
     chunk_id: ChunkId = Field(..., min_length=22, max_length=64)
     meeting_id: str = Field(..., pattern=MEETING_ID_PATTERN)
     meeting_title: str = Field(..., min_length=1, max_length=500)
-    meeting_date: AwareDatetime = Field(...)
+    meeting_date: date | None = Field(default=None)
     speaker: str = Field(..., min_length=1, max_length=200)
     text: str = Field(..., min_length=1, max_length=20_000)
     dense_score: float | None = Field(default=None)

@@ -117,6 +117,7 @@ def _make_pass1_fixture(
         meeting_id=meeting_id,
         title="测试会议",
         meeting_date=None,
+        meeting_date_expression=None,
         participants=[
             Participant(name="Alice", role="主持人"),
             Participant(name="Bob"),
@@ -164,6 +165,7 @@ def _make_pass2_fixture(meeting_id: str, utterance_ids: list[str]) -> Pass2Resul
                 owner="张三",
                 action="提交测试报告",
                 deadline=None,
+                deadline_expression="下周三前",
                 utterance_ids=[utterance_ids[2]],
                 quote="张三下周三前提交测试报告",
                 confidence=0.85,

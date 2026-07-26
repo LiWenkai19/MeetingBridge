@@ -27,3 +27,5 @@ class MeetingDetail:
     utterances: list[Utterance]
     decisions: list[Decision]
     commitments: list[CommitmentWithState]
+    meeting_summary: str | None
+    tldr: tuple[str, ...]

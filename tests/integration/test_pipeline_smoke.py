@@ -124,11 +124,12 @@ async def test_pipeline_multispeaker_happy_path(
 
 async def test_pipeline_monologue_branch(
     tiny_srt_monologue: str,
+    pass1_fixture_factory,
     pass2_fixture_factory,
     pass4_fixture: Pass4Result,
     make_fake_llm,
 ) -> None:
-    """独白 SRT (unique speaker=1): 不调 Pass1, 走 fallback_hard_split → Pass2 → Pass4。
+    """独白 SRT (unique speaker=1): 运行 Pass1 取标题/日期, L2 走 fallback_hard_split → Pass2 → Pass4。
 
     tiny_srt_monologue = 4 utt 全 Alice。Pipeline:
     - unique_speakers=1 → 跳过 Pass1, 直接 fallback_hard_split
@@ -142,14 +143,11 @@ async def test_pipeline_monologue_branch(
     n_utt = 4
     utterance_ids = [make_utterance_id(mid, i) for i in range(1, n_utt + 1)]
 
-    # 独白 4 短 utt 总 char ~60, fallback_hard_split(max_tokens=800) 必产 1 个 L2 chunk。
-    # 队列精确匹配 Pipeline 调用序列: [pass2 × 1, pass4]。
-    # **review major fix**: 早期版本预填 4 pass2 + pass4 → 若 fallback 只切 1 chunk,
-    # Pass4 从队列 pop(0) 抢到 pass2_result, FakeLLM.structured() 检测类型不匹配 raise
-    # TypeError, 被 _run_pass4_safe 捕获后静默走 placeholder, pass4_fixture 从未被消费 —
-    # 冒烟测试假绿, 无法防这类回归。改为精确长度队列 + 身份断言强制暴露。
+    # ADR-009: 独白现在也执行 Pass1，但 L2 仍走 fallback_hard_split。
+    # FakeLLM 调用序列: 1 个 pass1 + 1 个 pass2 + 1 个 pass4 = 3
+    pass1_result = pass1_fixture_factory(mid, n_utt)
     pass2_result = pass2_fixture_factory(mid, utterance_ids)
-    fake = make_fake_llm(structured_responses=[pass2_result, pass4_fixture])
+    fake = make_fake_llm(structured_responses=[pass1_result, pass2_result, pass4_fixture])
 
     output = await run_pipeline(raw_text=tiny_srt_monologue, llm=fake)
 
@@ -163,13 +161,12 @@ async def test_pipeline_monologue_branch(
     assert unique == {"Alice"}
 
     # fallback_hard_split 对 4 短 utt 应产 1 个 L2 chunk (总 token ~30 << max_tokens=800)。
-    # 严格断 == 1 让 chunker 未来若语义漂移 (如强制 min 分段数) 立即红。
     assert len(output.l2_chunks) == 1
     assert output.l2_chunks[0].chunk_source == "heuristic"
 
-    # FakeLLM 调用序列: 无 pass1, 1 个 pass2, 1 个 pass4
+    # FakeLLM 调用序列: pass1 + pass2 + pass4 (ADR-009 独白仍调 Pass1 取标题/日期)
     call_pass_names = [c.pass_name for c in fake.calls]
-    assert "pass1" not in call_pass_names, "独白分支应跳过 Pass1"
+    assert "pass1" in call_pass_names, "独白分支 ADR-009 应运行 Pass1 (取标题/日期)"
     pass2_calls = [c for c in fake.calls if c.pass_name == "pass2"]
     pass4_calls = [c for c in fake.calls if c.pass_name == "pass4"]
     assert len(pass2_calls) == 1
@@ -178,10 +175,8 @@ async def test_pipeline_monologue_branch(
     # 身份断言 (review major fix): Pass4 必须真走 fixture 而非静默 placeholder。
     assert output.extraction.pass4.meeting_summary == pass4_fixture.meeting_summary
 
-    # MeetingExtraction.pass1 走 placeholder (架构 §4.2 line 251 fallback 场景)
-    assert output.extraction.pass1.confidence == 0.0
-    assert output.extraction.pass1.chunks == []
-    assert output.extraction.pass1.participants == []
+    # MeetingExtraction.pass1 走真实 Pass1 结果 (独白 ADR-009 运行 Pass1)
+    assert output.extraction.pass1.confidence == 0.85
 
 
 # ─── Pass1 异常兜底: LLM 失败 → to_l2_chunks 启发式 ────────────

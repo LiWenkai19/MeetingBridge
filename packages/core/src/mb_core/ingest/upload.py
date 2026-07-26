@@ -30,8 +30,8 @@ import logging
 import re
 import time
 from collections import Counter
-from datetime import datetime, timezone
-from typing import Literal
+from datetime import UTC, datetime, timezone
+from typing import Any, Literal
 
 from mb_core.ingest.base import IngestionRejectedError
 from mb_core.schemas import (
@@ -439,6 +439,32 @@ def parse_srt(text: str, meeting_id: str) -> list[Utterance]:
     return utterances
 
 
+def _parse_json_started_at(text: str) -> datetime | None:
+    """从 JSON 顶层 key 提取 tz-aware ISO-8601 `started_at`.
+
+    只接受带显式 UTC offset 或 Z 的值；naive 或非法格式静默忽略 (warning).
+    """
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("started_at")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    stripped = value.strip()
+    try:
+        dt = datetime.fromisoformat(stripped)
+    except ValueError:
+        _log.warning("JSON started_at 无法解析为 ISO-8601: %r", stripped)
+        return None
+    if dt.tzinfo is None:
+        _log.warning("JSON started_at 缺少时区偏移: %r，忽略", stripped)
+        return None
+    return dt.astimezone(UTC)
+
+
 def parse_json(text: str, meeting_id: str) -> list[Utterance]:
     """JSON 转写解析: 契约见下, 出错静默降级返空列表。
 
@@ -783,7 +809,12 @@ class UploadAdapter:
 
         # 架构 §4.1 line 224: 语言检测 → meta.language (W1 启发式, 阶段二 fasttext)
         detected_lang = _detect_language(canonical)
-        meta = MeetingMeta(language=detected_lang)
+        # JSON 顶层 `started_at` (仅 aware, 非 JSON 格式返回 None)
+        json_started_at = _parse_json_started_at(canonical) if fmt == "json" else None
+        meta = MeetingMeta(
+            language=detected_lang,
+            started_at=json_started_at,
+        )
 
         # 组装 Provenance (根据 utterances 反推质量画像)
         provenance = _compute_provenance(utterances, source_format=fmt)

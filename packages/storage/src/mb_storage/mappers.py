@@ -376,6 +376,7 @@ class CommitmentRow(TypedDict):
     quote: str
     supporting_utterance_ids: str
     source_utterance_id: str | None
+    deadline_expression: str | None
 
 
 class CommitmentWithState(NamedTuple):
@@ -432,6 +433,7 @@ def commitment_to_row(
         "quote": c.quote,
         "supporting_utterance_ids": _list_to_json(c.utterance_ids),
         "source_utterance_id": c.utterance_ids[0] if c.utterance_ids else None,
+        "deadline_expression": c.deadline_expression,
     }
 
 
@@ -467,6 +469,7 @@ def row_to_commitment(
         owner=owner,
         action=_get(row, "content"),
         deadline=deadline,
+        deadline_expression=_get(row, "deadline_expression"),
         utterance_ids=_json_to_list(_get(row, "supporting_utterance_ids")),
         quote=_get(row, "quote"),
         confidence=_get(row, "confidence"),

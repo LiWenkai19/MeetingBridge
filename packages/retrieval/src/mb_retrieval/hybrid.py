@@ -22,7 +22,7 @@ import sqlite3
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from typing import Final
 
 import jieba
@@ -51,7 +51,7 @@ class _RawSparseHit:
     text: str
     speaker: str
     bm25_score: float
-    meeting_started_at_ts: int
+    meeting_started_at_ts: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,7 +61,7 @@ class _RawDenseHit:
     text: str
     speaker: str
     distance: float
-    meeting_started_at_ts: int
+    meeting_started_at_ts: int | None
 
 
 def _validate_int(name: str, value: object, *, minimum: int, maximum: int) -> int:
@@ -127,9 +127,19 @@ def _speaker_name(name: str) -> str:
     return name if name.strip() else "unknown"
 
 
-def _meeting_timestamp(record: MeetingRecord) -> int:
-    value = record.started_at if record.started_at is not None else record.created_at
-    return int(value.timestamp())
+def _meeting_timestamp(record: MeetingRecord) -> int | None:
+    """返回 epoch 秒用于时间衰减；未知日期返回 None。"""
+    if record.meeting_date is not None:
+        meeting_dt = datetime(
+            record.meeting_date.year,
+            record.meeting_date.month,
+            record.meeting_date.day,
+            tzinfo=UTC,
+        )
+        return int(meeting_dt.timestamp())
+    if record.started_at is not None:
+        return int(record.started_at.timestamp())
+    return None
 
 
 def _meeting_title(record: MeetingRecord, fallback: str | None) -> str:
@@ -148,13 +158,15 @@ def _dense_channel(hits: Sequence[DenseChunkHit]) -> dict[str, _RawDenseHit]:
             )
         if hit.chunk_id in dense:
             raise ValueError(f"dense channel 含重复 chunk_id={hit.chunk_id!r}")
+        # ADR-009: 忽略 Chroma 的 meeting_started_at_ts（可能陈旧或为 0），
+        # 最终时间衰减由 SQLite canonical meeting_date 决定。
         dense[hit.chunk_id] = _RawDenseHit(
             chunk_id=hit.chunk_id,
             meeting_id=hit.metadata.meeting_id,
             text=hit.text,
             speaker=_speaker_name(hit.metadata.speaker_name),
             distance=hit.distance,
-            meeting_started_at_ts=hit.metadata.meeting_started_at_ts,
+            meeting_started_at_ts=None,
         )
     return dense
 
@@ -218,12 +230,12 @@ def _rrf_fuse(
 
 
 def _time_weight(
-    meeting_started_at_ts: int,
+    meeting_started_at_ts: int | None,
     *,
     now_ts: int,
     halflife_days: float,
 ) -> float:
-    if meeting_started_at_ts <= 0:
+    if meeting_started_at_ts is None or meeting_started_at_ts <= 0:
         return 1.0
     age_seconds = max(0, now_ts - meeting_started_at_ts)
     age_days = age_seconds / _SECONDS_PER_DAY
@@ -308,19 +320,12 @@ def hybrid_retrieve(
 
         text = dense.text if dense is not None else sparse.text  # type: ignore[union-attr]
         speaker = dense.speaker if dense is not None else sparse.speaker  # type: ignore[union-attr]
-        started_at_ts = (
-            dense.meeting_started_at_ts
-            if dense is not None and dense.meeting_started_at_ts > 0
-            else _meeting_timestamp(record)
-        )
+        decay_ts = _meeting_timestamp(record)
         weight = _time_weight(
-            started_at_ts,
+            decay_ts,
             now_ts=effective_now_ts,
             halflife_days=halflife,
         )
-        meeting_date = record.started_at or record.created_at
-        if meeting_date.tzinfo is None:
-            meeting_date = meeting_date.replace(tzinfo=UTC)
         ranked.append(
             RetrievedChunk(
                 chunk_id=chunk_id,
@@ -329,7 +334,7 @@ def hybrid_retrieve(
                     record,
                     sparse.meeting_title if sparse is not None else None,
                 ),
-                meeting_date=meeting_date,
+                meeting_date=record.meeting_date,
                 speaker=speaker,
                 text=text,
                 dense_score=(1.0 / (1.0 + dense.distance)) if dense is not None else None,

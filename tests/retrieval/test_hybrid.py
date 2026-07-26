@@ -154,7 +154,7 @@ def test_time_decay_one_halflife() -> None:
 
 
 def test_time_decay_unknown_time_is_one() -> None:
-    weight = _time_weight(0, now_ts=1_700_000_000, halflife_days=30.0)
+    weight = _time_weight(None, now_ts=1_700_000_000, halflife_days=30.0)
     assert weight == 1.0
 
 
