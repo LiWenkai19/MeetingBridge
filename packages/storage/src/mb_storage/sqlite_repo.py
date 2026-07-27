@@ -117,17 +117,26 @@ import json
 from typing import Final, Literal, TypeAlias, cast
 
 from mb_core.pipeline import PipelineOutput
-from mb_core.schemas import Commitment, CommitmentDraft, Decision, Utterance
+from mb_core.schemas import (
+    Commitment,
+    CommitmentDraft,
+    Decision,
+    StateTransition,
+    Utterance,
+)
 
 from mb_storage.mappers import (
     CommitmentWithState,
+    StateTransitionWithId,
     commitment_to_row,
     decision_to_row,
     dt_to_sql,
     row_to_commitment,
     row_to_decision,
+    row_to_state_transition,
     row_to_utterance,
     sql_to_dt,
+    state_transition_to_row,
     utterance_to_row,
 )
 
@@ -1128,7 +1137,95 @@ def search_utterances(
     ]
 
 
-# ─── Task 24: 决策祖先递归 CTE ──────────────────────────────────
+# ─── Task 35: 承诺追踪器仓库函数 ────────────────────────────────
+
+
+def list_open_commitments(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+) -> list[CommitmentWithState]:
+    """跨会议列出未完结的承诺 (现只扫描 PENDING 状态)。
+
+    返回 `list[CommitmentWithState]`，每个元素带 owner_display_name 经 JOIN 解析。
+    """
+    params: list[object] = []
+    predicates: list[str] = [
+        "c.current_state = 'PENDING'",
+        "m.status = 'ready'",
+    ]
+    if project_id is not None:
+        predicates.append("m.project_id = ?")
+        params.append(project_id)
+    sql = (
+        "SELECT c.*, p.display_name AS owner_display_name "
+        "FROM commitments AS c "
+        "JOIN meetings AS m ON m.id = c.meeting_id "
+        "LEFT JOIN participants AS p ON p.id = c.owner_participant_id "
+        "WHERE " + " AND ".join(predicates) + " "
+        "ORDER BY c.due_date ASC, c.created_at ASC"
+    )
+    rows = _execute_rows(conn, sql, tuple(params))
+    return [row_to_commitment(row) for row in rows]
+
+
+def append_state_transition(
+    conn: sqlite3.Connection,
+    transition: StateTransition,
+    *,
+    transition_id: str,
+    new_state: str,
+) -> None:
+    """原子追加一条 StateTransition 并更新 commitments.current_state。
+
+    单事务内完成两个写入；该事务不应被嵌套在 caller 的已有事务中。
+    """
+    row = state_transition_to_row(transition, id=transition_id)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(
+            "INSERT INTO state_transitions "
+            "(id, commitment_id, from_state, to_state, transition_time, "
+            " trigger, confidence, evidence_meeting_id, evidence_chunk_id, reasoning) "
+            "VALUES (:id, :commitment_id, :from_state, :to_state, :transition_time, "
+            " :trigger, :confidence, :evidence_meeting_id, :evidence_chunk_id, :reasoning)",
+            row,
+        )
+        cursor = conn.execute(
+            "UPDATE commitments SET current_state = ?, last_checked_at = ? "
+            "WHERE id = ?",
+            (
+                new_state,
+                dt_to_sql(transition.transition_time),
+                transition.commitment_id,
+            ),
+        )
+        if cursor.rowcount != 1:
+            raise ValueError(
+                f"append_state_transition 未命中 commitment_id "
+                f"{transition.commitment_id!r} (可能不存在或已删除)"
+            )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def get_transitions_for_commitment(
+    conn: sqlite3.Connection,
+    commitment_id: str,
+) -> list[StateTransitionWithId]:
+    """读取一条承诺的所有状态变更记录，按 transition_time 升序。"""
+    rows = _execute_rows(
+        conn,
+        "SELECT * FROM state_transitions WHERE commitment_id = ? "
+        "ORDER BY transition_time ASC",
+        (commitment_id,),
+    )
+    return [row_to_state_transition(row) for row in rows]
+
+
+# ─── Task 24: 决策祖先递归 CTE
 
 
 def get_decision_ancestors(

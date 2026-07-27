@@ -127,11 +127,20 @@ def make_commitment_id(meeting_id: str, seq: int) -> str:
     return f"{meeting_id}#com#{_format_seq(seq)}"
 
 
+def make_transition_id(commitment_id: str, seq: int) -> str:
+    """生成 state_transition id。
+
+    格式: `<commitment_id>#tr#<seq>` (Task 35 CommitmentTracker)。
+    """
+    return f"{commitment_id}#tr#{_format_seq(seq)}"
+
+
 __all__ = [
     "blake3_short",
     "make_chunk_id_l2",
     "make_commitment_id",
     "make_decision_id",
     "make_meeting_id",
+    "make_transition_id",
     "make_utterance_id",
 ]
