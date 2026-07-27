@@ -61,5 +61,8 @@ htmlcov/
 # Claude Code 工作目录 (临时 worktree，不提交)
 .claude/
 *.safetensors
+
+# 始终提交 CLAUDE.md
+!CLAUDE.md
 *.pt
 *.onnx
