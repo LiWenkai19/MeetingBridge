@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Mapping
+
+from mb_storage.mappers import CommitmentWithState
 
 from mb_storage.sqlite_repo import (
     MeetingRecord,
@@ -12,9 +15,10 @@ from mb_storage.sqlite_repo import (
     get_meeting,
     get_utterances_by_meeting,
     list_meetings as _list_meetings,
+    list_open_commitments,
 )
 
-from apps.web.services.models import MeetingDetail
+from apps.web.services.models import CommitmentsByState, MeetingDetail
 
 
 def list_ready_meetings(
@@ -73,3 +77,26 @@ def get_meeting_detail(
             meeting_summary=record.meeting_summary,
             tldr=record.tldr,
         )
+
+
+def list_all_commitments(
+    conn: sqlite3.Connection,
+    *,
+    lock: threading.RLock,
+    project_id: str | None = None,
+) -> CommitmentsByState:
+    """Return all tracked commitments grouped by current state."""
+    with lock:
+        raw = list_open_commitments(conn, project_id=project_id)
+    result: CommitmentsByState = {
+        "PENDING": [],
+        "DONE": [],
+        "MODIFIED": [],
+        "UNKNOWN": [],
+    }
+    for entry in raw:
+        state = entry.current_state
+        if state not in result:
+            state = "PENDING"
+        result[state].append(entry)
+    return result

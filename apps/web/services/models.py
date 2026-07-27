@@ -8,6 +8,9 @@ from mb_core.schemas import Decision, Utterance
 from mb_storage.mappers import CommitmentWithState
 from mb_storage.sqlite_repo import MeetingRecord
 
+# 看板按状态分组的承诺集合
+CommitmentsByState = dict[str, list[CommitmentWithState]]
+
 
 @dataclass(frozen=True)
 class IngestProgress:
