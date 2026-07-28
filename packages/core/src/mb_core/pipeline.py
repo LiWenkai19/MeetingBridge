@@ -106,9 +106,14 @@ _EXPLICIT_DATE_PATTERNS = (
 
 
 def _parse_explicit_calendar_date(expression: str) -> date | None:
-    """解析 ADR-009 白名单内的完整年月日；不推断年份或相对日期。"""
+    """解析 ADR-009 白名单内的完整年月日；不推断年份或相对日期。
+
+    使用 search 而非 fullmatch：LLM 返回的 expression 可能附带括号内星期等噪声
+    （如 "2026年7月6日（周一）"），search 能容错提取，与 pass2_extract 的
+    _absolute_date_in_expression 行为一致。
+    """
     for pattern in _EXPLICIT_DATE_PATTERNS:
-        match = pattern.fullmatch(expression.strip())
+        match = pattern.search(expression.strip())
         if match is None:
             continue
         try:
