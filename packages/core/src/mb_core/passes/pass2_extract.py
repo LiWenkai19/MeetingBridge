@@ -128,6 +128,9 @@ _PASS2_PROMPT_TEMPLATE = """\
     quote, confidence
   }}
   (initial_state="PENDING" 由 Pipeline 层填, LLM 不需输出)
+- **utterance_ids 白名单**: 本 chunk 允许使用的 utterance_id 严格限制为上面列出的 [{utterance_ids_block}]。
+  任何 decision/commitment 的 utterance_ids 若包含列表外的 ID 将直接丢弃。
+  不要提取仅在其他 chunk 中首次提出的决策或承诺。
 - deadline 规则：
   - deadline_expression 必须逐字来自本条 commitment 引用的 utterance
   - 会议日期已知时，可按会议时区解析相对表达，再输出 UTC deadline
@@ -182,6 +185,7 @@ def _build_pass2_prompt(
         meeting_id=chunk.meeting_id,
         chunk_id=chunk.chunk_id,
         language=raw.meta.language,
+        utterance_ids_block=", ".join(chunk.utterance_ids),
         meeting_date=(
             temporal_context.meeting_date.isoformat()
             if temporal_context.meeting_date is not None

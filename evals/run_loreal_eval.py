@@ -55,6 +55,8 @@ async def run_all(
         print(f"\n── Meeting #{num} ({len(block)} chars) ──", flush=True)
         try:
             output = await run_pipeline(raw_text=block, llm=llm)
+            # rate-limit guard: 给 DeepSeek 留 3 秒余量
+            await asyncio.sleep(3.0)
         except Exception as exc:
             print(f"  ❌ pipeline failed: {type(exc).__name__}: {exc}", flush=True)
             failed += 1
