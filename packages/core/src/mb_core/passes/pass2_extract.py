@@ -182,6 +182,7 @@ def _build_pass2_prompt(
         meeting_id=chunk.meeting_id,
         chunk_id=chunk.chunk_id,
         language=raw.meta.language,
+        utterance_ids_block=", ".join(chunk.utterance_ids),
         meeting_date=(
             temporal_context.meeting_date.isoformat()
             if temporal_context.meeting_date is not None
