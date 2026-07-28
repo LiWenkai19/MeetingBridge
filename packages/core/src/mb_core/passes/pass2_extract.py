@@ -98,8 +98,8 @@ def _validate_commitment_deadline(
     return draft.model_copy(update={"deadline": deadline_utc})
 
 
-# W1 占位 prompt template (含 "JSON" 字样, ADR-005 硬要求)
-_PASS2_PROMPT_TEMPLATE = """\
+# W1 占位 prompt template (含 “JSON” 字样, ADR-005 硬要求)
+_PASS2_PROMPT_TEMPLATE = “””\
 你是会议分析助手。请从以下 L2 语义段中抽取**决策**和**承诺**, 输出严格符合 schema 的 JSON。
 
 **关键约束 — 只提取当前 chunk 的内容**:
@@ -127,14 +127,11 @@ _PASS2_PROMPT_TEMPLATE = """\
     utterance_ids (list, 至少 1 条; **必须**来自本段 chunk 的 utterance_ids),
     quote, confidence
   }}
-  (initial_state="PENDING" 由 Pipeline 层填, LLM 不需输出)
-- **utterance_ids 白名单**: 本 chunk 允许使用的 utterance_id 严格限制为上面列出的 [{utterance_ids_block}]。
-  任何 decision/commitment 的 utterance_ids 若包含列表外的 ID 将直接丢弃。
-  不要提取仅在其他 chunk 中首次提出的决策或承诺。
+  (initial_state=”PENDING” 由 Pipeline 层填, LLM 不需输出)
 - deadline 规则：
   - deadline_expression 必须逐字来自本条 commitment 引用的 utterance
   - 会议日期已知时，可按会议时区解析相对表达，再输出 UTC deadline
-  - 会议日期 unknown 时，"下周三/月底前"等相对表达必须保留 expression 且 deadline=null
+  - 会议日期 unknown 时，”下周三/月底前”等相对表达必须保留 expression 且 deadline=null
   - 含完整年月日的绝对表达可直接解析；不得使用当前时间、抓取/导入时间或猜测年份
   - 只有 expression 不足以确定时分时，日期型 deadline 按会议当地 23:59:59 解释
 - **无决策/承诺时输出空数组** `[]`, 不要省略字段
@@ -159,7 +156,7 @@ _PASS2_PROMPT_TEMPLATE = """\
 {chunk_text}
 
 请输出 JSON:
-"""
+“””
 
 
 def _build_pass2_prompt(
