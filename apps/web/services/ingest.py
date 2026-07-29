@@ -168,7 +168,7 @@ def run_ingest_pipeline(
                 conn,
                 chroma,
                 output,
-                embeddings=embeddings,
+                embeddings=embeddings,  # type: ignore[arg-type]  # np.ndarray satisfies Iterable[float] at runtime; stub mismatch
                 embedder_version=settings.siliconflow_embed_model,
                 project_id=normalized_project_id,
             )

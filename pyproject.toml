@@ -65,3 +65,14 @@ mb-shared = { workspace = true }
 asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+
+# mypy 配置:
+# - jieba 无 library stubs (第三方中文分词库), per-module ignore_missing_imports
+# - apps/__init__.py 让 apps 成显式包, 消除 apps.web.services 双模块名歧义
+#   (namespace 推断既把 apps 当根 -> web.services, 又从 cwd 算 -> apps.web.services)
+[tool.mypy]
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = "jieba"
+ignore_missing_imports = true

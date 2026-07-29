@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import threading
 
-import sqlite3
 
 from mb_core.schemas import AnswerDraft, SourceRef
 from mb_storage.chroma_repo import close_chroma_repo, open_chroma_repo
@@ -211,31 +210,16 @@ def test_ask_question_with_valid_answer(
 
         insert_meeting(conn, output)
 
-        # Provide fake embeddings for every chunk
-        import numpy as np
-
-        all_chunk_ids = [c.chunk_id for c in output.l1_chunks] + [
-            c.chunk_id for c in output.l2_chunks
-        ]
-        fake_vectors = {
-            cid: np.ones(1024, dtype=np.float32) for cid in all_chunk_ids
-        }
-
         # Manually insert utterances so FTS5 has content — only if not already inserted
         existing = conn.execute(
             "SELECT COUNT(*) FROM utterances WHERE meeting_id = ?", (meeting_id,)
         ).fetchone()
         if existing and existing[0] == 0:
             from mb_storage.sqlite_repo import (
-                _insert_participants,
                 seq_from_utterance_id,
                 utterance_to_row,
             )
 
-            from mb_storage.sqlite_repo import (
-                seq_from_utterance_id,
-                utterance_to_row,
-            )
 
             speaker_names = {u.speaker.display_name for u in output.raw.utterances}
 

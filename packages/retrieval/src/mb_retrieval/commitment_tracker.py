@@ -15,7 +15,6 @@ from mb_core.schemas import (
     StateTransitionTrigger,
 )
 from mb_storage.mappers import CommitmentWithState
-from mb_llm.client import LLMClient
 from mb_shared.ids import make_transition_id
 from mb_storage.chroma_repo import ChromaRepo
 from mb_storage.sqlite_repo import (
@@ -182,7 +181,7 @@ async def run_commitment_tracker(
         st = StateTransition(
             commitment_id=delta.commitment_id,
             from_state=existing.current_state,
-            to_state=delta.new_state,
+            to_state=delta.new_state,  # type: ignore[arg-type]  # runtime-validated above (line 172)
             transition_time=now,
             trigger=trigger,
             confidence=delta.confidence,

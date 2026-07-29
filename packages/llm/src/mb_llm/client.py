@@ -391,7 +391,7 @@ class LLMClient:
                 with attempt:
                     if attempt.retry_state.attempt_number > 1:
                         retry_count = attempt.retry_state.attempt_number - 1
-                    resp: ChatCompletion = await client.chat.completions.create(
+                    resp = await client.chat.completions.create(
                         model=model_id,
                         messages=[{"role": "user", "content": prompt}],
                         max_tokens=max_tokens,
@@ -574,13 +574,13 @@ class LLMClient:
                         # 累加语义: 记录跨所有反哺轮的 tenacity 总重试次数
                         # (架构 §4.6 line 432 观测性要求; 单轮 max 会低估 rate-limit 频率)
                         cur_retry = attempt.retry_state.attempt_number - 1
-                        resp = await client.chat.completions.create(
+                        resp = await client.chat.completions.create(  # type: ignore[call-overload]
                             model=model_id,
                             messages=[{"role": "user", "content": current_prompt}],
                             max_tokens=max_tokens,
                             temperature=temperature,
                             timeout=timeout_s,
-                            response_format=response_format,  # type: ignore[arg-type]
+                            response_format=response_format,
                         )
                 # tenacity 完成后累加本轮 attempt 数
                 retry_count += cur_retry

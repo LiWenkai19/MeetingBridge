@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import threading
 from datetime import UTC, datetime
 
 import pytest
@@ -13,7 +12,6 @@ from mb_retrieval.commitment_tracker import (
     _build_tracker_prompt,
     run_due_date_scan,
 )
-from mb_storage.chroma_repo import close_chroma_repo, open_chroma_repo
 from mb_storage.mappers import CommitmentWithState
 from mb_storage.schema import close_database, open_database
 from mb_storage.sqlite_repo import (
@@ -24,7 +22,7 @@ from mb_storage.sqlite_repo import (
     insert_meeting,
     list_open_commitments,
 )
-from mb_shared.ids import make_commitment_id, make_meeting_id, make_transition_id, make_utterance_id
+from mb_shared.ids import make_meeting_id, make_transition_id, make_utterance_id
 
 
 @pytest.fixture
@@ -64,7 +62,6 @@ def test_list_open_commitments_empty(tmp_path, pipeline_output) -> None:
 def test_list_open_commitments_after_ready(
     tmp_path, pipeline_output
 ) -> None:
-    from mb_storage.sqlite_repo import compare_and_set_meeting_status
 
     conn = open_database(tmp_path)
     try:
@@ -82,8 +79,6 @@ def test_list_open_commitments_after_ready(
 
 
 def test_append_and_read_transition(tmp_path, pipeline_output) -> None:
-    from mb_storage.sqlite_repo import compare_and_set_meeting_status, get_commitments_by_meeting
-    from mb_shared.ids import make_transition_id
 
     conn = open_database(tmp_path)
     try:
@@ -124,7 +119,6 @@ def test_append_and_read_transition(tmp_path, pipeline_output) -> None:
 
 
 def test_due_date_scan_updates_overdue(tmp_path, pipeline_output) -> None:
-    from mb_storage.sqlite_repo import compare_and_set_meeting_status, get_commitments_by_meeting
 
     conn = open_database(tmp_path)
     try:

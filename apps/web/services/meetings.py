@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
-from collections.abc import Mapping
 
-from mb_storage.mappers import CommitmentWithState
 
 from mb_storage.sqlite_repo import (
     MeetingRecord,

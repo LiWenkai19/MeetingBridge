@@ -31,7 +31,7 @@ import re
 import time
 from collections import Counter
 from datetime import UTC, datetime, timezone
-from typing import Any, Literal
+from typing import Literal
 
 from mb_core.ingest.base import IngestionRejectedError
 from mb_core.schemas import (

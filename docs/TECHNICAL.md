@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-23 (W3 Task 30 · Streamlit services + durable Ingest 页面落地, 8 web tests)
+- **最后更新**: 2026-07-28 (W3.5 Temporal 31 + W4 QA 32-34 + W5 Tracker 35-36 + 4 bugfix 同步补登 + 清 ruff/mypy 回归债; 102 tests, 5 pages, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -391,6 +391,11 @@ output: PipelineOutput = await run_pipeline(raw_text, llm)
   `Commitment(**draft.model_dump())` 组装 (加 initial_state="PENDING")
 - **Adapter DI**: `adapter: IngestionAdapter | None = None` 允许 caller 传 MockAdapter (评测)
   / 未来 WebhookAdapter
+- **Task 31 时态上下文 (ADR-009)**: pipeline 新增 `_resolve_temporal_context(raw, pass1)`
+  统一解出一个 `MeetingTemporalContext` (meeting_date / source / IANA 时区 / 原文表达式)。
+  source `started_at` 优先于 Pass1 推断; Pass1 仅在确定性 Y-M-D parser 命中且表达式出现在
+  转写中时才采纳; 无可信日期留 None, 不回退 `created_at`。默认会议时区 `Asia/Shanghai`
+  (Settings 可配), 随会议持久化。**独白仍走 hard-split L2, 但会跑 Pass1 取时态元数据**。
 
 **W1 已知限制** (阶段二演化):
 - `cost_usd = 0.0` 硬编码 (W2 从 structlog trace 聚合)
@@ -398,6 +403,9 @@ output: PipelineOutput = await run_pipeline(raw_text, llm)
 - Pass2 串行 (架构 §4.3 line 267 prompt caching 复用, W2 可 `asyncio.gather` 提速)
 - 无 progress_callback (W4 Streamlit UI 加)
 - `model_used` 硬编码 "deepseek-chat" fallback (W2 从 llm/settings 拿)
+- **CommitmentTracker 未自动挂 ingest** (Task 35): `run_commitment_tracker` /
+  `run_due_date_scan` 已实现并单测覆盖, 但 ingest service 只调到 `persist_meeting`,
+  tracker 目前仅在 `tests/storage/test_commitment_tracker.py` 调用, 未在真实导入流自动触发
 
 ### 3.14 `mb_storage.schema` (Task 21, W2 阶段第一步)
 
@@ -435,6 +443,13 @@ finally:
   不为 DDL 隐式 BEGIN, `with conn:` 无事务语义), 任一 DDL 失败整体回滚
 - **`close_database(conn)`**: `PRAGMA wal_checkpoint(TRUNCATE)` 后 close (checkpoint
   异常静默吞), 避免 Windows 上 -wal 文件残留 (删库/云同步失败)
+- **Task 31 schema v1 -> v2 迁移 (ADR-009)**: `_SCHEMA_VERSION=2`, `migrate_schema(conn)`
+  按 `PRAGMA user_version` 顺序补未跑迁移, 每步包在显式事务里 + `column_exists` 幂等保护;
+  拒绝高于代码版本的 future schema。v1 新增 5 列: `meetings.meeting_date /
+  meeting_date_source / meeting_timezone / meeting_date_expression` +
+  `commitments.deadline_expression`; v2 新增 2 列: `meetings.meeting_summary /
+  tldr_json` (Task 32 Pass4 持久化)。遗留行回填规则: 有 `started_at` -> 派生 calendar date
+  + source='source_started_at'; 无则留 unknown, **绝不从 `created_at` 回填**。
 
 **W2 已知限制** (演化):
 - **不含** `embedding_cache` 表 (架构 line 339 明确要求独立 `cache.db`, 未来独立 Task)
@@ -600,6 +615,20 @@ default. 若未来 Commitment 加 required 无 default 字段, `import mb_storag
 - **附带升级 mappers.py**: `_dt_to_sql/_sql_to_dt` 提升为公共 `dt_to_sql/sql_to_dt`
   (保留 backward-compat alias), sqlite_repo 顶层 import.
 
+**Task 31-35 增量** (sqlite_repo 持续扩展, 见 §3.17 查询路径 + §3.22 tracker):
+- **Pass4 持久化 (Task 32)**: `insert_meeting` 现写入 `meetings.meeting_summary` +
+  `tldr_json` (从 `ext.pass4`), `MeetingRecord` 投影 `meeting_summary: str | None` +
+  `tldr: tuple[str, ...]`。
+- **`delete_meeting(conn, meeting_id)` (Task 33)**: 级联删 meetings + 所有子表
+  (participants/utterances/decisions/commitments/state_transitions) + FTS5;
+  recovery service 用它 + `delete_chunks_by_meeting` 做 stuck 会议重置。
+- **`compare_and_set_meeting_status(conn, meeting_id, expected, new)` (Task 27/31)**:
+  durable status CAS, tracker / saga 共用。
+- **`append_state_transition(conn, st, *, transition_id, new_state)` (Task 35)**:
+  追加 state_transitions 行 + 同事务更新 `commitments.current_state` (RULE/LLM trigger 通用)。
+- **`list_open_commitments(conn, *, project_id=None)` / `get_transitions_for_commitment`**
+  (Task 35): tracker 输入端 + 历史查询。
+
 ### 3.17 `mb_storage.sqlite_repo` 查询路径 (Task 24)
 
 **只读返回类型**:
@@ -760,6 +789,80 @@ status、计数和异常类型，不含正文/vector/异常消息。
 failed、dry-run、ready/missing skip、batch scan、error isolation、type guard；与 Task 27/26
 合跑 50/50，通过全量 storage+pipeline 65/65。目标 Ruff + focused mypy + diff check 全绿。
 
+### 3.21 `mb_retrieval.hybrid` (Task 29, W3 Retrieval)
+
+```python
+from mb_retrieval.hybrid import hybrid_retrieve
+
+hits: list[RetrievedChunk] = hybrid_retrieve(
+    query="谁负责对接飞书 API",
+    chroma=chroma, conn=conn,
+    query_embedding=vec.tolist(),      # 调用方预计算
+    embedder_version=settings.siliconflow_embed_model,
+    project_id=None, k=8,
+)
+```
+
+- **双通道 L1 对齐**: Chroma dense top-50 L1 + jieba-tokenized FTS5 BM25 top-50 L1, 都在 L1
+  粒度 (避免 L2 mapping 无 manifest 问题)
+- **融合**: 等权 RRF (k=60) -> 30 天半衰期 time decay -> top-8 `RetrievedChunk`
+- **降级**: 稀疏通道 FTS5 异常 (含 1000 字符溢出) 静默降级为仅密集通道
+- **时态 (ADR-009)**: `RetrievedChunk.meeting_date` 改 nullable; 未知日期用中性 time weight 1.0,
+  不伪造具体日期; SQLite 是展示/新鲜度的权威, Chroma `meeting_started_at_ts` 仅为 legacy
+  exact-source 时间戳/sentinel, 不覆盖 SQLite
+
+### 3.22 `mb_retrieval.commitment_tracker` (Task 35, W5 Tracker, ADR-009 / 架构 §5.5)
+
+```python
+from mb_retrieval.commitment_tracker import run_commitment_tracker, run_due_date_scan
+
+# LLM trigger: 新会议导入后, 把 open commitments 配对新会议 chunk
+transitions = await run_commitment_tracker(conn, chroma, chunks, meeting_id, llm, project_id=pid)
+# RULE trigger: 扫超期 PENDING -> UNKNOWN
+expired = run_due_date_scan(conn)
+```
+
+- **`run_commitment_tracker`**: 先 `list_open_commitments` 取未完成承诺, 构建 prompt 列出
+  open commitments + 新会议 chunks, LLM `structured(_TrackerOutput)` 输出
+  `objects: [{commitment_id, new_state, evidence_chunk_id, reasoning, confidence}]`。
+  - **幻觉护栏**: `commitment_id` 不在 open 集合 / `evidence_chunk_id` 不在新会议 chunk 集合
+    -> 跳过 + log.warning; `new_state` 非 4 态合法值 -> 跳过; `new_state == current_state` -> 无变化跳过
+  - **trigger 判定**: DONE/MODIFIED -> `LLM`; (UNKNOWN via due-date 走 RULE)
+  - LLM 异常 -> 返回 `[]` (不 crash)
+- **`run_due_date_scan`**: RULE trigger, 扫 `deadline < now` 的 PENDING -> UNKNOWN
+  (confidence=0.8, evidence=None, reasoning 含截止日期)
+- **落库**: 两条路径都调 `append_state_transition(conn, st, *, transition_id, new_state)`,
+  同事务追加 state_transitions 行 + 更新 `commitments.current_state`; transition_id 用
+  `make_transition_id(commitment_id, seq)` (mb_shared.ids)
+- **未自动挂 ingest**: 两个函数目前仅在 `tests/storage/test_commitment_tracker.py` 调用,
+  ingest service 未自动触发 (见 §3.13 限制); 需上层显式编排
+
+### 3.23 `apps.web.services` + pages (Task 30 基座 + Task 33/34/36 扩展, W3-W5 前端)
+
+**应用边界**: pages 只 import `apps.web.services` facade (`tests/web/test_page_imports.py`
+AST 强制); services 聚合 pipeline/embedding/saga/query/tracker/recovery。
+
+- **`lifecycle.init_resources()`**: `@st.cache_resource` 缓存 `ResourceContext`
+  (conn + chroma + emb + settings + shared `threading.RLock`); `ExitStack` 保证 partial
+  startup 释放; startup reconcile error 向侧边栏暴露
+- **`ingest.run_ingest_pipeline()`**: 后台线程串行 pipeline -> embeddings (16 条/批) ->
+  saga `persist_meeting`; 每 ingest 独立 `LLMClient` + event loop + `finally aclose()`;
+  progress 经 `queue.Queue[IngressProgress]` 推送
+- **`meetings`**: `list_ready_meetings` (status=ready) / `list_stuck_meetings`
+  (ingested/failed, 供 recovery) / `get_meeting_detail` (聚合 utterances + decisions +
+  commitments + Pass4 meeting_summary + tldr, 仅 ready) / `list_all_commitments` (按
+  PENDING/DONE/MODIFIED/UNKNOWN 分组, 供看板)
+- **`qa.ask_question()`**: `hybrid_retrieve` -> LLM `AnswerDraft` 生成 -> **CitationEnforcer**
+  (`_enforce_citations` 校验每条 source.chunk_id 必须在检索上下文, 不在即幻觉 -> 重试最多
+  2 轮, 把错误注入 prompt 重跑; 仍失败 -> degraded Answer); 空语料库/空输入走降级分支
+- **`recovery.reset_meeting()`**: 删 stuck (ingested/failed) 会议 (SQLite `delete_meeting`
+  级联 + Chroma `delete_chunks_by_meeting`), **拒绝 ready 会议**; 供 list 页 reset 按钮
+- **Pages** (5 个): `1_ingest` (粘贴/上传 + 隐私 consent + 进度 + recovery 提示) /
+  `2_meeting_list` (ready 列表 + stuck-meeting recovery 区, reset 按钮) /
+  `3_meeting_detail` (transcript/decisions/commitments tabs + 底部 Pass4 全局摘要) /
+  `4_qa` (chat 风格跨会议 QA, project filter, 引用 popover, 调试 expander) /
+  `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行)
+
 ---
 
 ## 4. 关键契约
@@ -829,6 +932,8 @@ seq 一律 5 位 zero-pad, 5-10 位十进制 (上限 99_999_999)。
 | 007 | Chroma 稳定单 collection 与 Saga 边界 (rename 非 merge) | Accepted |
 | 008 | Durable Storage Saga — 状态、补偿与崩溃语义 | Accepted |
 
+| 009 | Temporal semantics + SQLite migration (时态 taxonomy + schema v1->v2 + Pass1Result.meeting_date frozen-schema 变更授权) | Accepted |
+
 ---
 
 ## 5. 使用示例 (端到端 stub, W1 阶段 B 可跑)
@@ -869,7 +974,7 @@ asyncio.run(main())
 
 ## 6. 开发进度
 
-### 6.1 W1 阶段总览
+### 6.1 阶段总览
 
 | 阶段 | Task | 状态 |
 |---|---|---|
@@ -880,6 +985,10 @@ asyncio.run(main())
 | **E: Pipeline 空壳** | 16-18 | ✅ 全部完成 |
 | **F: 冒烟测试** | 19-20 | ✅ 全部完成 (5/5 test 绿, 0.74s) |
 | **W2 · Storage 层** | 21-28 | ✅ 全部完成 (schema/mappers/SQLite/Chroma/saga/reconcile) |
+| **W3 · Retrieval + UI 基座** | 29-30 | ✅ 全部完成 (hybrid retrieval + Streamlit services + durable Ingest) |
+| **W3.5 · Temporal** | 31 | ✅ 完成 (ADR-009 时态语义 + schema v1->v2 迁移 + Pass4 持久化) |
+| **W4 · QA** | 32-34 | ✅ 全部完成 (Pass4 持久化 / recovery reset / 跨会议 QA + CitationEnforcer) |
+| **W5 · Tracker** | 35-36 | ✅ 全部完成 (commitment 状态机 LLM+RULE + Kanban 看板) |
 
 ### 6.2 已完成 Task 明细
 
@@ -928,8 +1037,15 @@ asyncio.run(main())
 | 28 | mb_storage.reconcile: startup crash recovery; conservative `ingested/failed` cleanup without manifest; meeting-wide Chroma delete for orphan/partial records; dry-run mode; page-scanned `reconcile_all`; ADR-008 | packages/storage/src/mb_storage/reconcile.py + packages/storage/src/mb_storage/__init__.py + tests/storage/test_reconcile.py | 2 (并行双 agent 审查算法/error/crash/contract; 11/11 reconcile + 65/65 全仓 pytest, Ruff+mypy 绿) |
 | 29 | mb_retrieval.hybrid: Chroma dense top-50 + FTS5 BM25 top-50 L1; jieba tokenized query; equal-weight RRF fusion (k=60); 30-day half-life time decay; top-8 RetrievedChunk output; L1‑only channel for deterministic granularity; query‑length‑safe jieba→FTS5 pipeline; speaker‑name empty guard; `_meeting_timestamp` falsy‑safe `started_at` fallback; catch‑safe sparse channel degradation | packages/retrieval/src/mb_retrieval/hybrid.py + packages/retrieval/pyproject.toml + tests/retrieval/conftest.py + tests/retrieval/test_hybrid.py | 1 (首轮单 agent 审查: 1 high `ValueError` crash + 1 dense‑status‑filter + 3 low fixes; 全部修复; 18/18 retr + 82/82 全仓, Ruff+mypy 绿) |
 | 30 | Streamlit 多页面基础 + durable Ingest: `apps.web.services` 应用边界；ResourceContext + shared RLock；rollback-safe lifecycle；每 ingest 独立 LLMClient/event loop + aclose；pipeline→embedding→saga；privacy consent version；file/text limits；meeting list/detail query facade；pages import allowlist | apps/web/streamlit_app.py + apps/web/services/* + apps/web/pages/* + packages/llm/src/mb_llm/client.py + tests/web/* | 2 (1 agent review: 1 critical global-resource race + 4 high lifecycle/job/recovery + 3 medium；critical/主要当前范围修复；8 web tests + full regression) |
+| 31 | ADR-009 时态语义 + schema v1->v2 迁移: `_resolve_temporal_context` (meeting_date / source / IANA 时区 / 表达式; source `started_at` 优先于 Pass1 推断, 无可信日期留 None **不回退 created_at**); `Pass1Result.meeting_date` 类型 AwareDatetime->date (frozen-schema 变更, ADR-009 授权); `Commitment.deadline_expression` 字段; `RetrievedChunk.meeting_date` nullable; 默认时区 Asia/Shanghai (Settings 可配); `migrate_schema` 用 `PRAGMA user_version` 事务幂等 + column_exists 保护, 拒 future schema; 独白仍 hard-split 但跑 Pass1 取时态 | packages/core/src/mb_core/pipeline.py + schemas.py + packages/storage/src/mb_storage/{schema,sqlite_repo,mappers}.py + packages/shared/src/mb_shared/config.py + docs/adr/009 | 2 (双 agent: 时态 taxonomy / 迁移幂等 / frozen-schema 变更授权 / temporal 解析边界) |
+| 32 | Pass4 摘要持久化: meetings 加 `meeting_summary` + `tldr_json` 列 (schema v2); `insert_meeting` 写 `ext.pass4.meeting_summary` + tldr; `MeetingRecord` 投影 `meeting_summary: str\|None` + `tldr: tuple[str,...]`; `get_meeting_detail` 聚合返回 | packages/storage/src/mb_storage/{schema,sqlite_repo}.py + apps/web/services/{meetings,models}.py | 1 |
+| 33 | Recovery reset workflow: `recovery.reset_meeting` 删 stuck (ingested/failed) 会议 (SQLite `delete_meeting` 级联 + Chroma `delete_chunks_by_meeting`), **拒绝 ready**; `list_stuck_meetings`; 2_meeting_list 加 stuck recovery 区 + reset 按钮; 1_ingest 加 recovery 提示 | apps/web/services/recovery.py + meetings.py + pages/{1_ingest,2_meeting_list}.py + sqlite_repo.py (delete_meeting) | 1 |
+| 34 | 跨会议 QA + CitationEnforcer: `qa.ask_question` (hybrid_retrieve -> LLM `AnswerDraft` -> `_enforce_citations` 校验 source.chunk_id 必须在检索上下文, 幻觉则重试最多 2 轮注入错误重跑, 仍失败 degraded); 4_qa chat 页 (project filter + in-session history + 引用 popover + 调试 expander); 空语料/空输入降级 | apps/web/services/qa.py + pages/4_qa.py | 1 |
+| 35 | Commitment tracker 状态机: `run_commitment_tracker` (LLM 配对 open commitments vs 新会议 chunks -> StateTransition, 幻觉护栏: commitment_id/chunk_id 不在集合即跳过); `run_due_date_scan` (RULE: PENDING 超期 -> UNKNOWN); `append_state_transition` 同事务更新 `commitments.current_state`; `list_open_commitments` + `get_transitions_for_commitment`; `make_transition_id` (mb_shared.ids); **未自动挂 ingest** (仅测试调用, 见 §3.13/§3.22) | packages/retrieval/src/mb_retrieval/commitment_tracker.py + sqlite_repo.py + mb_shared/ids.py + tests/storage/test_commitment_tracker.py | 1 |
+| 36 | Commitment Kanban 看板: 5_kanban 页 4 列 (PENDING/DONE/MODIFIED/UNKNOWN) + metric 行 + per-commitment 卡片; `list_all_commitments` 按状态分组; `CommitmentsByState` model | apps/web/pages/5_kanban.py + services/{meetings,models}.py | 1 |
+| bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
 
-**累计**: **45 Task 完成, 75+ 轮独立 review, 消化 393+ findings** (含 23 critical / 95+ major)。**W1 全部收官, W2 Storage 全部完成, W3 Retrieval + UI 基础完成**。
+**累计**: **36 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36) 全部完成 + 4 bugfix; 102 tests pass**。W1-W5 主线收官。**注: Task 31-36 + bugfix 未走完整对抗审查 (用户指示暂免), 文档本次 (2026-07-28) 补登; ruff/mypy 有回归待清 (§7.4)**。
 
 ### 6.3 W1 收官验证
 
@@ -950,7 +1066,24 @@ asyncio.run(main())
 - ✅ Task 27: `mb_storage.saga` durable status + frozen prepared write + exact-ID compensation (ADR-008)
 - ✅ Task 28: `mb_storage.reconcile` startup crash recovery + conservative cleanup
 - ✅ Task 29: `mb_retrieval.hybrid` Chroma dense + FTS5 BM25 + RRF fusion + time decay
-- Streamlit UI (apps/web) 从 W3 起
+- ✅ Task 30: Streamlit services + durable Ingest 页面基座 (3 页 + lifecycle/ingest/meetings facade)
+- ✅ Task 31: ADR-009 时态语义 + schema v1->v2 迁移 (`_resolve_temporal_context` + 5 列)
+- ✅ Task 32: Pass4 摘要持久化 (meetings.meeting_summary + tldr_json)
+- ✅ Task 33: Recovery reset workflow (reset_meeting + stuck 列表 + reset 按钮)
+- ✅ Task 34: 跨会议 QA + CitationEnforcer (qa service + 4_qa chat 页)
+- ✅ Task 35: Commitment tracker 状态机 (LLM 配对 + RULE 超期扫描; 未自动挂 ingest)
+- ✅ Task 36: Commitment Kanban 看板 (5_kanban 4 列)
+
+**下一步 (待办, 未实现)**:
+- 清技术债: 29 ruff errors + 2 mypy errors (§7.4, Task 31-36/bugfix PR 合并后回归)
+- CommitmentTracker 自动挂 ingest 流 (现仅 `tests/storage/test_commitment_tracker.py` 调用)
+- 成本聚合 (`PipelineOutput.cost_usd` 硬编码 0.0)
+- 长会议 map-reduce (raw text > 40k chars fail-fast, 未分段)
+- Pass2 并行 (串行遍历 L2 chunks, `asyncio.gather` 待加)
+- 多轮 QA 历史 (超 in-session state)
+- 矛盾检测 / 决策路径可视化
+- Anthropic backend (LLMClient 仅 DeepSeek)
+- evals/run_loreal_eval.py 12 场真实数据端到端验证 (脚本已就位, 需真实 DeepSeek key 跑)
 
 ---
 
@@ -990,6 +1123,36 @@ asyncio.run(main())
 - ADR-004 前置清单已于 2026-07-22 完成, 详见 `tests/storage/test_chromadb_1x_spike.py` 与 ADR-004 末尾验证表
 - 正式 `chroma_repo` 必须: 多字段 where 显式 `$and`; 更新已有 ID 用 `upsert()`; list metadata 可用 `$contains`
 - 架构文档 §4.4 line 323 / 328 的 0.5 时代假设需按 §7.2 漂移项修订
+
+### 7.4 Task 31-36 + bugfix 后的回归债 (2026-07-28 核查, **同日清完**)
+
+Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/type 回归, 本次补登文档时核查并清完:
+
+- **ruff: 29 errors -> 0** (24 `--fix` 自动修 + 5 手动): 多为合并后的重复 import (如 `utterance_to_row` 在
+  `sqlite_repo.py` 重复定义) + unused imports。手动修的 5 个含 3 个真 bug:
+  `embedding.py` `__all__` 误列方法名 `embed_batch`/`embed_batch_cached` (实为 `SiliconFlowEmbedding`
+  方法, 非模块级); `sqlite_repo.py::delete_meeting` rollback `except Exception:` 漏 `as exc` 致
+  `type(exc).__name__` NameError; `streamlit_app.py` `nav_pages` 只注册 3 页 (Task 34/36 的 `4_qa.py`/
+  `5_kanban.py` 未接进 `st.navigation`, UI 侧边栏点不到) + 死变量 `pages = sorted(...)` 残留 -> 补成 5 页。
+- **mypy: 2 -> 0** (原始) + 揭露的既存 10 个 (原始 2 错误修复后 mypy 继续检查, 暴露被掩盖的):
+  - 原始: `jieba` 无 stubs (加 `[[tool.mypy.overrides]] ignore_missing_imports`); `apps.web.services` 双模块名
+    (根因 `apps/` 无 `__init__.py`, namespace 推断歧义 -> 加 `apps/__init__.py` 让 apps 成显式包)。
+  - 揭露的 10: `schema.py` 重复定义 `DEFAULT_DB_FILENAME`/`MIN_SQLITE_VERSION`/`_log` (Task 31 merge artifact,
+    121-138 与 179-187 完全重复, 删后者); `client.py:394` `resp` 重复类型注解; `client.py:577` openai
+    `create` overload 不匹配 (`response_format` 类型, type: ignore[call-overload]); `commitment_tracker.py:184`
+    `to_state=str` vs Literal (运行时已校验, type: ignore); `ingest.py:171` embeddings `dict[str,object]` vs
+    `Mapping[str,Iterable[float]]` (ndarray 运行时满足, type: ignore); `1_ingest.py:134` `persist_result`
+    推断 object (page 不便 import 类型, type: ignore)。
+- **CommitmentTracker 未自动挂 ingest** (Task 35, 见 §3.13/§3.22): `run_commitment_tracker` /
+  `run_due_date_scan` 仅 `tests/storage/test_commitment_tracker.py` 调用, 真实导入流未触发,
+  需上层编排 (ingest 成功后调 tracker, 周期跑 due-date scan)。**未清 (功能性, 非 lint 债)**。
+- **evals/run_loreal_eval.py**: 12 场 L'Oréal 真实数据端到端脚本已就位, 但未在 CI 跑
+  (需真实 DeepSeek key, 有 API 成本)。**未清 (需真实 key)**。
+- **文档补登**: Task 31-36 + 4 bugfix 此前未进 TECHNICAL.md §6.2 / plan tracker
+  (本次 2026-07-28 补; 对抗审查按用户指示暂免)。**已清**。
+
+**当前状态 (2026-07-28)**: 102 tests pass, ruff 0 errors, mypy 0 errors。回归债清完。
+剩余功能性待办见 §6.3 next step (tracker 挂 ingest / 真实 eval / cost / map-reduce / Pass2 并行 / 多轮 QA / 矛盾检测 / Anthropic)。
 
 ---
 
@@ -1088,3 +1251,42 @@ asyncio.run(main())
   隐私 consent 文本按配置 data_root/provider 版本化；上传 1MB / 文本 40k 上限，拒绝 NUL/未知编码；startup reconcile error 在侧边栏可见。
   1 agent 对抗审查发现 process-global unlocked resources critical、LLM cross-loop、daemon job ownership、partial startup leak、input size、import denylist、hard-coded consent 等；当前 Task 修复 critical + lifecycle/thread/input/import/privacy，recovery operation/job registry 延后后续任务。
   **8 web tests（service ingest/query/lifecycle/import allowlist）+ 全仓回归；Ruff + focused mypy 绿。**
+- 2026-07-26 · **W3.5 Task 31** ADR-009 时态语义 + SQLite v1->v2 迁移:
+  `_resolve_temporal_context` 统一 meeting_date/source/IANA 时区/表达式; source `started_at`
+  优先于 Pass1 推断, 无可信日期留 None **不回退 created_at**; `Pass1Result.meeting_date`
+  AwareDatetime->date (frozen-schema 变更授权); `Commitment.deadline_expression`;
+  `RetrievedChunk.meeting_date` nullable; 默认时区 Asia/Shanghai; `migrate_schema` 用
+  `PRAGMA user_version` 事务幂等 + column_exists + 拒 future schema。双 agent 审查收敛。
+- 2026-07-26 · **W4 Task 32** Pass4 摘要持久化: meetings 加 `meeting_summary` + `tldr_json`
+  (schema v2); `insert_meeting` 写 Pass4 产物; `MeetingRecord` + `get_meeting_detail` 投影。
+- 2026-07-26 · **W4 Task 33** Recovery reset workflow: `reset_meeting` 删 stuck 会议
+  (SQLite 级联 + Chroma), 拒 ready; `list_stuck_meetings`; list 页 reset 按钮 + ingest 页提示。
+- 2026-07-26 · **W4 Task 34** 跨会议 QA + CitationEnforcer: `ask_question` hybrid_retrieve
+  -> AnswerDraft -> `_enforce_citations` 校验 source.chunk_id 在检索上下文 (幻觉重试 2 轮,
+  仍失败 degraded); 4_qa chat 页 (project filter + in-session history + 引用 popover)。
+- 2026-07-26 · **W5 Task 35** Commitment tracker 状态机: `run_commitment_tracker` (LLM 配对
+  open commitments vs 新会议 chunks -> StateTransition, 幻觉护栏 commitment_id/chunk_id
+  不在集合即跳过) + `run_due_date_scan` (RULE: PENDING 超期 -> UNKNOWN);
+  `append_state_transition` 同事务更新 current_state; `make_transition_id`。
+  **未自动挂 ingest** (仅测试调用)。
+- 2026-07-26 · **W5 Task 36** Commitment Kanban: 5_kanban 4 列 (PENDING/DONE/MODIFIED/UNKNOWN)
+  + metric 行; `list_all_commitments` 分组; `CommitmentsByState` model。
+- 2026-07-26~28 · **bugfix** (PR 合并, 未跑对抗审查): 日期解析 (search 改非 fullmatch) /
+  Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度 / Pass2 strict utterance whitelist /
+  eval rate-limit guard (3s sleep) / smart quotes merge artifact。**引入 29 ruff + 2 mypy 回归** (§7.4)。
+- 2026-07-28 · **文档补登** (本次): TECHNICAL.md §3 加 §3.21 hybrid (Task 29 之前漏登) +
+  §3.22 commitment_tracker + §3.23 apps.web.services; §3.13/3.14/3.16 inline 补时态/迁移/新 API;
+  §4.5 加 ADR-009; §6.1 加 W3/W3.5/W4/W5 行; §6.2 加 Task 31-36 + bugfix 行; §6.3 推进 next step;
+  §7.4 记回归债; plan tracker + 外层 CLAUDE.md 同步。**按用户指示暂免对抗审查, 仅更新文档**。
+  当前: 102 tests pass, ruff 29 errors + mypy 2 errors 待清。
+- 2026-07-28 · **清回归债** (本次, 同日): ruff 29->0 + mypy 2->0 (含修复后被揭露的既存 10 个)。
+  真 bug 修 3: (1) `embedding.py` `__all__` 误列方法名 `embed_batch`/`embed_batch_cached` (实为类方法);
+  (2) `sqlite_repo.py::delete_meeting` rollback `except Exception:` 漏 `as exc` 致 NameError;
+  (3) `streamlit_app.py` nav 只注册 3 页, `4_qa.py`/`5_kanban.py` 未接进 `st.navigation` (Task 34/36 遗漏)
+  + 死变量 `pages` 残留 -> 补成 5 页 nav。
+  merge artifact 修 1: `schema.py` 重复定义 `DEFAULT_DB_FILENAME`/`MIN_SQLITE_VERSION`/`_log` (Task 31, 删后者)。
+  类型修: `client.py:394` resp 重复注解; `client.py:577` openai create overload (type: ignore);
+  `commitment_tracker.py:184` to_state Literal (运行时已校验); `ingest.py:171` embeddings ndarray;
+  `1_ingest.py:134` persist_result attr。配置: 加 `[tool.mypy]` (jieba override + warn_unused_ignores)
+  + `apps/__init__.py` (消 namespace 双名歧义)。
+  **当前: 102 tests pass, ruff 0 errors, mypy 0 errors (46 files)。三绿。**

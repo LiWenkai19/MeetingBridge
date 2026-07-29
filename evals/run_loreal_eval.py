@@ -7,11 +7,9 @@ runs each through run_pipeline + persist_meeting, then prints a summary.
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import sqlite3
 import sys
-import textwrap
 from pathlib import Path
 
 from mb_core.pipeline import run_pipeline
@@ -21,7 +19,6 @@ from mb_shared.embedding import SiliconFlowEmbedding
 from mb_storage.chroma_repo import ChromaRepo, close_chroma_repo, open_chroma_repo
 from mb_storage.saga import persist_meeting
 from mb_storage.schema import close_database, open_database
-from mb_storage.sqlite_repo import compare_and_set_meeting_status
 
 # ── helpers ────────────────────────────────────────────────
 

@@ -131,7 +131,7 @@ def main() -> None:
         if result_container:
             persist_result, _ = result_container[0]
             if persist_result is not None:
-                mid = persist_result.meeting_id
+                mid = persist_result.meeting_id  # type: ignore[attr-defined]  # PersistMeetingResult; type not imported to keep page boundary clean
                 st.markdown(f"会议 ID: `{mid}`")
                 st.markdown(
                     f"可在 **会议详情** 页面输入 `{mid}` 查看分析结果。"
