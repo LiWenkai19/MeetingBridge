@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-28 (W3.5 Temporal 31 + W4 QA 32-34 + W5 Tracker 35-36 + 4 bugfix 同步补登 + 清 ruff/mypy 回归债; 102 tests, 5 pages, ruff+mypy 双绿)
+- **最后更新**: 2026-07-29 (Task 37 综合分析闭环: tracker 挂 ingest + 列表/看板 project filter; 105 tests, 5 pages, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -403,9 +403,6 @@ output: PipelineOutput = await run_pipeline(raw_text, llm)
 - Pass2 串行 (架构 §4.3 line 267 prompt caching 复用, W2 可 `asyncio.gather` 提速)
 - 无 progress_callback (W4 Streamlit UI 加)
 - `model_used` 硬编码 "deepseek-chat" fallback (W2 从 llm/settings 拿)
-- **CommitmentTracker 未自动挂 ingest** (Task 35): `run_commitment_tracker` /
-  `run_due_date_scan` 已实现并单测覆盖, 但 ingest service 只调到 `persist_meeting`,
-  tracker 目前仅在 `tests/storage/test_commitment_tracker.py` 调用, 未在真实导入流自动触发
 
 ### 3.14 `mb_storage.schema` (Task 21, W2 阶段第一步)
 
@@ -834,8 +831,14 @@ expired = run_due_date_scan(conn)
 - **落库**: 两条路径都调 `append_state_transition(conn, st, *, transition_id, new_state)`,
   同事务追加 state_transitions 行 + 更新 `commitments.current_state`; transition_id 用
   `make_transition_id(commitment_id, seq)` (mb_shared.ids)
-- **未自动挂 ingest**: 两个函数目前仅在 `tests/storage/test_commitment_tracker.py` 调用,
-  ingest service 未自动触发 (见 §3.13 限制); 需上层显式编排
+- **已挂 ingest (Task 37)**: `apps/web/services/ingest.py` 在 `persist_meeting` 成功且
+  `disposition=="created"` 后, 于 `with lock` 内 `asyncio.run` 调 `run_commitment_tracker`,
+  传 `output.l2_chunks` + `meeting_id` + `project_id` (只配对同项目 open commitments)。
+  对称 `pipeline_runner`: 默认新建独立 `LLMClient` + `aclose`; 注入 `tracker_runner` (测试)
+  时跳过 LLMClient, 零真实 API。`already_ready` 幂等命中不重复跑 (避免重复 StateTransition)。
+  **tracker 失败不阻断 ingest** (persist 已成功=业务成功), 仅 `_log.warning`。
+- **`run_due_date_scan` 未挂**: 时间驱动 (超期), 不是事件驱动 (新会议导入), 不该在每次 ingest
+  跑。留作后续 schedule 任务 (cron / 启动时扫)。
 
 ### 3.23 `apps.web.services` + pages (Task 30 基座 + Task 33/34/36 扩展, W3-W5 前端)
 
@@ -847,21 +850,23 @@ AST 强制); services 聚合 pipeline/embedding/saga/query/tracker/recovery。
   startup 释放; startup reconcile error 向侧边栏暴露
 - **`ingest.run_ingest_pipeline()`**: 后台线程串行 pipeline -> embeddings (16 条/批) ->
   saga `persist_meeting`; 每 ingest 独立 `LLMClient` + event loop + `finally aclose()`;
-  progress 经 `queue.Queue[IngressProgress]` 推送
-- **`meetings`**: `list_ready_meetings` (status=ready) / `list_stuck_meetings`
-  (ingested/failed, 供 recovery) / `get_meeting_detail` (聚合 utterances + decisions +
-  commitments + Pass4 meeting_summary + tldr, 仅 ready) / `list_all_commitments` (按
-  PENDING/DONE/MODIFIED/UNKNOWN 分组, 供看板)
+  progress 经 `queue.Queue[IngressProgress]` 推送。**created 后自动跑 CommitmentTracker**
+  (Task 37, 见 §3.22); 失败不阻断; `tracker_runner` 可注入 (测试零真实 API)
+- **`meetings`**: `list_ready_meetings` (status=ready, **支持 project_id 过滤**) /
+  `list_stuck_meetings` (ingested/failed, 供 recovery) / `get_meeting_detail` (聚合
+  utterances + decisions + commitments + Pass4 meeting_summary + tldr, 仅 ready) /
+  `list_all_commitments` (**支持 project_id 过滤**, 按状态分组供看板)
 - **`qa.ask_question()`**: `hybrid_retrieve` -> LLM `AnswerDraft` 生成 -> **CitationEnforcer**
   (`_enforce_citations` 校验每条 source.chunk_id 必须在检索上下文, 不在即幻觉 -> 重试最多
   2 轮, 把错误注入 prompt 重跑; 仍失败 -> degraded Answer); 空语料库/空输入走降级分支
 - **`recovery.reset_meeting()`**: 删 stuck (ingested/failed) 会议 (SQLite `delete_meeting`
   级联 + Chroma `delete_chunks_by_meeting`), **拒绝 ready 会议**; 供 list 页 reset 按钮
-- **Pages** (5 个): `1_ingest` (粘贴/上传 + 隐私 consent + 进度 + recovery 提示) /
-  `2_meeting_list` (ready 列表 + stuck-meeting recovery 区, reset 按钮) /
+- **Pages** (5 个, 全部支持 sidebar project filter): `1_ingest` (粘贴/上传 + 隐私 consent +
+  进度 + recovery 提示 + project_id 输入) /
+  `2_meeting_list` (ready 列表 + stuck-meeting recovery 区, reset 按钮, **project filter**) /
   `3_meeting_detail` (transcript/decisions/commitments tabs + 底部 Pass4 全局摘要) /
   `4_qa` (chat 风格跨会议 QA, project filter, 引用 popover, 调试 expander) /
-  `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行)
+  `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行, **project filter**)
 
 ---
 
@@ -989,6 +994,7 @@ asyncio.run(main())
 | **W3.5 · Temporal** | 31 | ✅ 完成 (ADR-009 时态语义 + schema v1->v2 迁移 + Pass4 持久化) |
 | **W4 · QA** | 32-34 | ✅ 全部完成 (Pass4 持久化 / recovery reset / 跨会议 QA + CitationEnforcer) |
 | **W5 · Tracker** | 35-36 | ✅ 全部完成 (commitment 状态机 LLM+RULE + Kanban 看板) |
+| **W5.5 · 综合分析闭环** | 37 | ✅ 完成 (tracker 挂 ingest + 列表/看板 project filter) |
 
 ### 6.2 已完成 Task 明细
 
@@ -1044,8 +1050,9 @@ asyncio.run(main())
 | 35 | Commitment tracker 状态机: `run_commitment_tracker` (LLM 配对 open commitments vs 新会议 chunks -> StateTransition, 幻觉护栏: commitment_id/chunk_id 不在集合即跳过); `run_due_date_scan` (RULE: PENDING 超期 -> UNKNOWN); `append_state_transition` 同事务更新 `commitments.current_state`; `list_open_commitments` + `get_transitions_for_commitment`; `make_transition_id` (mb_shared.ids); **未自动挂 ingest** (仅测试调用, 见 §3.13/§3.22) | packages/retrieval/src/mb_retrieval/commitment_tracker.py + sqlite_repo.py + mb_shared/ids.py + tests/storage/test_commitment_tracker.py | 1 |
 | 36 | Commitment Kanban 看板: 5_kanban 页 4 列 (PENDING/DONE/MODIFIED/UNKNOWN) + metric 行 + per-commitment 卡片; `list_all_commitments` 按状态分组; `CommitmentsByState` model | apps/web/pages/5_kanban.py + services/{meetings,models}.py | 1 |
 | bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
+| 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 
-**累计**: **36 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36) 全部完成 + 4 bugfix; 102 tests pass**。W1-W5 主线收官。**注: Task 31-36 + bugfix 未走完整对抗审查 (用户指示暂免), 文档本次 (2026-07-28) 补登; ruff/mypy 有回归待清 (§7.4)**。
+**累计**: **37 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37) 全部完成 + 4 bugfix; 105 tests pass**。"多场会议存进项目 -> 综合分析"闭环: ingest 归项目 + 跨会议 QA (带引用) + 承诺自动跨会议追踪 + 列表/看板按项目筛。**注: Task 31-37 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1073,10 +1080,12 @@ asyncio.run(main())
 - ✅ Task 34: 跨会议 QA + CitationEnforcer (qa service + 4_qa chat 页)
 - ✅ Task 35: Commitment tracker 状态机 (LLM 配对 + RULE 超期扫描; 未自动挂 ingest)
 - ✅ Task 36: Commitment Kanban 看板 (5_kanban 4 列)
+- ✅ Task 37: 综合分析闭环 (tracker 挂 ingest + 列表/看板 project filter)
 
 **下一步 (待办, 未实现)**:
-- 清技术债: 29 ruff errors + 2 mypy errors (§7.4, Task 31-36/bugfix PR 合并后回归)
-- CommitmentTracker 自动挂 ingest 流 (现仅 `tests/storage/test_commitment_tracker.py` 调用)
+- 清技术债: 29 ruff errors + 2 mypy errors (§7.4, Task 31-36/bugfix PR 合并后回归) **[已清 2026-07-28]**
+- CommitmentTracker 自动挂 ingest 流 (现仅 `tests/storage/test_commitment_tracker.py` 调用) **[已挂 Task 37]**
+- `run_due_date_scan` 周期调度 (超期扫描, 时间驱动非事件驱动, 不挂 ingest; 待 cron/启动扫)
 - 成本聚合 (`PipelineOutput.cost_usd` 硬编码 0.0)
 - 长会议 map-reduce (raw text > 40k chars fail-fast, 未分段)
 - Pass2 并行 (串行遍历 L2 chunks, `asyncio.gather` 待加)
@@ -1146,6 +1155,8 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
 - **CommitmentTracker 未自动挂 ingest** (Task 35, 见 §3.13/§3.22): `run_commitment_tracker` /
   `run_due_date_scan` 仅 `tests/storage/test_commitment_tracker.py` 调用, 真实导入流未触发,
   需上层编排 (ingest 成功后调 tracker, 周期跑 due-date scan)。**未清 (功能性, 非 lint 债)**。
+  -> **Task 37 已挂 `run_commitment_tracker` 到 ingest** (created 后 asyncio.run, 失败不阻断)。
+  `run_due_date_scan` 仍未挂 (时间驱动, 待 cron)。
 - **evals/run_loreal_eval.py**: 12 场 L'Oréal 真实数据端到端脚本已就位, 但未在 CI 跑
   (需真实 DeepSeek key, 有 API 成本)。**未清 (需真实 key)**。
 - **文档补登**: Task 31-36 + 4 bugfix 此前未进 TECHNICAL.md §6.2 / plan tracker
@@ -1290,3 +1301,17 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   `1_ingest.py:134` persist_result attr。配置: 加 `[tool.mypy]` (jieba override + warn_unused_ignores)
   + `apps/__init__.py` (消 namespace 双名歧义)。
   **当前: 102 tests pass, ruff 0 errors, mypy 0 errors (46 files)。三绿。**
+- 2026-07-29 · **Task 37 综合分析闭环**:
+  (1) ingest service 挂 CommitmentTracker: `persist_meeting` 成功且 `disposition=="created"` 后,
+  于 `with lock` 内 `asyncio.run(run_commitment_tracker(conn, chroma, output.l2_chunks,
+  meeting_id, llm, project_id=...))` 配对同项目 open commitments vs 新会议 L2 chunks;
+  对称 `pipeline_runner` 加 `tracker_runner` 注入参数 (默认新建独立 LLMClient+aclose, 注入时
+  llm=None 零真实 API); `already_ready` 不重复跑 (避免重复 StateTransition); tracker 失败
+  `_log.warning` 不阻断 ingest (persist 已成功)。
+  (2) 2_meeting_list + 5_kanban 加 sidebar project filter (复用 4_qa inline strip+空串->None
+  模式, service `list_ready_meetings`/`list_all_commitments` 已支持 project_id)。
+  修 1 个测试 bug: tracker 调用改全关键字传参 (mock `**kwargs` 收不到位置参数致 TypeError)。
+  落地: apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py +
+  tests/web/test_services_ingest.py (happy path 改 + 3 新用例)。
+  **105 tests pass (新 3), ruff 0, mypy 0。** "多场会议存进项目 -> 综合分析"闭环:
+  ingest 归项目 + 跨会议 QA (带引用) + 承诺自动跨会议追踪 + 列表/看板按项目筛。

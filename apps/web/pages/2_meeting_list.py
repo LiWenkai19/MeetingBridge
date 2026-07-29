@@ -18,8 +18,20 @@ def main() -> None:
 
     ctx: ResourceContext = st.session_state["resource_ctx"]
 
+    # ── Project filter ──
+    project_id = st.sidebar.text_input(
+        "项目 ID（可选）",
+        placeholder="限定项目范围",
+        key="meeting_list_project_id",
+    )
+    normalized_project = project_id.strip() if project_id else None
+    if normalized_project == "":
+        normalized_project = None
+
     # ── Ready meetings ──
-    meetings = list_ready_meetings(ctx.conn, lock=ctx.lock)
+    meetings = list_ready_meetings(
+        ctx.conn, lock=ctx.lock, project_id=normalized_project
+    )
 
     if not meetings:
         st.info("还没有已导入的会议，请前往导入页面上传转写文件。")

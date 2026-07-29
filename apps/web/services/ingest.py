@@ -15,6 +15,7 @@ import sqlite3
 from mb_core.ingest.base import IngestionRejectedError
 from mb_core.pipeline import PipelineOutput, run_pipeline
 from mb_llm.client import LLMClient
+from mb_retrieval.commitment_tracker import run_commitment_tracker
 from mb_shared.config import Settings
 from mb_shared.embedding import EmbeddingError, SiliconFlowEmbedding
 from mb_storage.chroma_repo import ChromaRepo
@@ -78,6 +79,7 @@ def run_ingest_pipeline(
     events: queue.Queue[IngestProgress],
     project_id: str | None = None,
     pipeline_runner: Callable[..., Awaitable[Any]] | None = None,
+    tracker_runner: Callable[..., Awaitable[Any]] | None = None,
     result_container: list[tuple[PersistMeetingResult | None, PipelineOutput | None]] | None = None,
 ) -> None:
     """Run Pipeline, embed every L1/L2 chunk, and persist both stores.
@@ -172,6 +174,47 @@ def run_ingest_pipeline(
                 embedder_version=settings.siliconflow_embed_model,
                 project_id=normalized_project_id,
             )
+
+            # ─── Commitment tracker (Task 35 -> ingest 接通) ───────────────
+            # 新会议持久化成功后, 把同项目 open commitments 配对新会议 L2 chunks,
+            # LLM 判断是否有状态变化 (DONE/MODIFIED)。只在 created 时跑 (already_ready
+            # 幂等命中不重复产生 StateTransition)。tracker 失败不阻断 ingest (persist
+            # 已成功=业务成功), 仅 log.warning。对称 pipeline_runner: 默认新建独立
+            # LLMClient + asyncio.run + aclose; 注入时 (测试) 跳过 LLMClient, 零真实 API。
+            if result.disposition == "created":
+                _emit(
+                    events,
+                    phase="tracker",
+                    message="正在检测跨会议承诺更新…",
+                    started_at=started_at,
+                )
+                tracker = tracker_runner or run_commitment_tracker
+                llm_t: LLMClient | None = (
+                    LLMClient(settings) if tracker_runner is None else None
+                )
+
+                async def _tracker_and_close() -> None:
+                    try:
+                        await tracker(
+                            conn=conn,
+                            chroma=chroma,
+                            chunks=output.l2_chunks,
+                            meeting_id=result.meeting_id,
+                            llm=llm_t,
+                            project_id=normalized_project_id,
+                        )
+                    finally:
+                        if llm_t is not None:
+                            await llm_t.aclose()
+
+                try:
+                    asyncio.run(_tracker_and_close())
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning(
+                        "web_ingest.tracker_failed meeting_id=%s error=%s",
+                        result.meeting_id,
+                        type(exc).__name__,
+                    )
         message = "会议已持久化。" if result.disposition == "created" else "会议已存在，已复用。"
         _emit(
             events,

@@ -20,7 +20,20 @@ def main() -> None:
     st.caption("跨会议承诺/待办追踪，按当前状态分组。每次导入新会议后自动检测更新。")
 
     ctx: ResourceContext = st.session_state["resource_ctx"]
-    groupings = list_all_commitments(ctx.conn, lock=ctx.lock)
+
+    # ── Project filter ──
+    project_id = st.sidebar.text_input(
+        "项目 ID（可选）",
+        placeholder="限定项目范围",
+        key="kanban_project_id",
+    )
+    normalized_project = project_id.strip() if project_id else None
+    if normalized_project == "":
+        normalized_project = None
+
+    groupings = list_all_commitments(
+        ctx.conn, lock=ctx.lock, project_id=normalized_project
+    )
 
     # Metric row
     m1, m2, m3, m4 = st.columns(4)

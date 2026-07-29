@@ -57,6 +57,11 @@ def test_run_ingest_pipeline_happy_path(tmp_path, pipeline_output) -> None:
     async def runner(**kwargs):
         return pipeline_output
 
+    tracker_calls: list[dict] = []
+
+    async def tracker(**kwargs):
+        tracker_calls.append(kwargs)
+
     try:
         run_ingest_pipeline(
             "valid transcript",
@@ -67,17 +72,24 @@ def test_run_ingest_pipeline_happy_path(tmp_path, pipeline_output) -> None:
             lock=threading.RLock(),
             events=events,
             pipeline_runner=runner,
+            tracker_runner=tracker,
             result_container=result_container,  # type: ignore[arg-type]
         )
         phases = []
         while not events.empty():
             phases.append(events.get().phase)
-        assert phases == ["pipeline", "embedding", "persist", "done"]
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "done"]
         result, output = result_container[0]
         assert result is not None
         assert output is pipeline_output
         assert get_meeting(conn, pipeline_output.raw.meeting_id).status == "ready"
         assert count_chunks(chroma) == len(pipeline_output.l1_chunks) + len(pipeline_output.l2_chunks)
+        # tracker was invoked once with created meeting + l2_chunks + correct project_id
+        assert len(tracker_calls) == 1
+        call = tracker_calls[0]
+        assert call["chunks"] == pipeline_output.l2_chunks
+        assert call["meeting_id"] == pipeline_output.raw.meeting_id
+        assert call["project_id"] is None
     finally:
         close_chroma_repo(chroma)
         close_database(conn)
@@ -129,6 +141,135 @@ def test_run_ingest_pipeline_pipeline_failure_is_safe(tmp_path) -> None:
         emitted = [events.get_nowait(), events.get_nowait()]
         assert emitted[-1].phase == "error"
         assert count_chunks(chroma) == 0
+    finally:
+        close_chroma_repo(chroma)
+        close_database(conn)
+
+
+def test_run_ingest_pipeline_tracker_skipped_on_already_ready(tmp_path, pipeline_output) -> None:
+    """Second ingest of the same transcript hits already_ready; tracker must NOT run."""
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+
+    async def runner(**kwargs):
+        return pipeline_output
+
+    tracker_calls: list[dict] = []
+
+    async def tracker(**kwargs):
+        tracker_calls.append(kwargs)
+
+    try:
+        # First ingest: created -> tracker runs once.
+        run_ingest_pipeline(
+            "valid transcript",
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=queue.Queue(),
+            pipeline_runner=runner,
+            tracker_runner=tracker,
+        )
+        assert len(tracker_calls) == 1
+
+        # Second ingest: already_ready -> tracker must not run again.
+        events2: queue.Queue[IngestProgress] = queue.Queue()
+        result_container: list[tuple[object | None, object | None]] = []
+        run_ingest_pipeline(
+            "valid transcript",
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=events2,
+            pipeline_runner=runner,
+            tracker_runner=tracker,
+            result_container=result_container,  # type: ignore[arg-type]
+        )
+        phases: list[str] = []
+        while not events2.empty():
+            phases.append(events2.get().phase)
+        # already_ready: no tracker phase
+        assert phases == ["pipeline", "embedding", "persist", "done"]
+        assert len(tracker_calls) == 1  # unchanged
+        result, _ = result_container[0]
+        assert result is not None
+        assert result.disposition == "already_ready"  # type: ignore[attr-defined]
+    finally:
+        close_chroma_repo(chroma)
+        close_database(conn)
+
+
+def test_run_ingest_pipeline_tracker_failure_does_not_block(tmp_path, pipeline_output) -> None:
+    """tracker raising must not turn ingest into an error; persist already succeeded."""
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+    events: queue.Queue[IngestProgress] = queue.Queue()
+    result_container: list[tuple[object | None, object | None]] = []
+
+    async def runner(**kwargs):
+        return pipeline_output
+
+    async def failing_tracker(**kwargs):
+        raise RuntimeError("tracker exploded")
+
+    try:
+        run_ingest_pipeline(
+            "valid transcript",
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=events,
+            pipeline_runner=runner,
+            tracker_runner=failing_tracker,
+            result_container=result_container,  # type: ignore[arg-type]
+        )
+        phases: list[str] = []
+        while not events.empty():
+            phases.append(events.get().phase)
+        # tracker phase emitted, but done still follows (not error)
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "done"]
+        result, _ = result_container[0]
+        assert result is not None  # ingest still succeeded
+        assert get_meeting(conn, pipeline_output.raw.meeting_id).status == "ready"
+    finally:
+        close_chroma_repo(chroma)
+        close_database(conn)
+
+
+def test_run_ingest_pipeline_passes_project_id_to_tracker(tmp_path, pipeline_output) -> None:
+    """tracker receives the normalized project_id so it only pairs same-project commitments."""
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+
+    async def runner(**kwargs):
+        return pipeline_output
+
+    tracker_calls: list[dict] = []
+
+    async def tracker(**kwargs):
+        tracker_calls.append(kwargs)
+
+    try:
+        run_ingest_pipeline(
+            "valid transcript",
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=queue.Queue(),
+            pipeline_runner=runner,
+            tracker_runner=tracker,
+            project_id="  proj-1  ",  # whitespace to exercise normalize
+        )
+        assert len(tracker_calls) == 1
+        assert tracker_calls[0]["project_id"] == "proj-1"
     finally:
         close_chroma_repo(chroma)
         close_database(conn)
