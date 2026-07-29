@@ -499,7 +499,5 @@ __all__ = [
     "BGE_M3_MAX_TOKENS",
     "EmbeddingError",
     "SiliconFlowEmbedding",
-    "embed_batch",
-    "embed_batch_cached",
     "estimate_tokens",
 ]

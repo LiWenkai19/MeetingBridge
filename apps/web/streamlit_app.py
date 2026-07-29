@@ -63,11 +63,12 @@ def _main() -> None:
     st.session_state["resource_ctx"] = resources
 
     pages_dir = Path(__file__).resolve().parent / "pages"
-    pages = sorted(pages_dir.glob("*.py"))
     nav_pages = [
         st.Page(str(pages_dir / "1_ingest.py"), title="导入会议", icon="📥"),
         st.Page(str(pages_dir / "2_meeting_list.py"), title="会议列表", icon="📋"),
         st.Page(str(pages_dir / "3_meeting_detail.py"), title="会议详情", icon="📄"),
+        st.Page(str(pages_dir / "4_qa.py"), title="问答", icon="💬"),
+        st.Page(str(pages_dir / "5_kanban.py"), title="承诺看板", icon="📌"),
     ]
     selected = st.navigation(nav_pages, position="sidebar")
     selected.run()

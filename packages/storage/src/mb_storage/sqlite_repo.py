@@ -687,7 +687,7 @@ def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
             "DELETE FROM meetings WHERE id = ?", (meeting_id,)
         )
         conn.commit()
-    except Exception:
+    except Exception as exc:
         conn.rollback()
         _log.error(
             "sqlite_repo.delete_meeting.rollback meeting_id=%s error=%s",

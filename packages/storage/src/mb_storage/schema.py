@@ -176,16 +176,6 @@ __all__ = [
     "open_database",
 ]
 
-_log = logging.getLogger(__name__)
-
-
-DEFAULT_DB_FILENAME: Final[str] = "meetingbridge.db"
-
-# 3.35 (2021-03) 是"FTS5 + WAL + 事务里创建虚表"的稳妥基线. Python 3.11+ 官方
-# wheel 附带的 sqlite 全部 >= 3.40, 但 conda / 老 Windows Store Python / 精简发行版
-# 可能落到 3.6.x, 需要前置 fail-fast.
-MIN_SQLITE_VERSION: Final[tuple[int, int, int]] = (3, 35, 0)
-
 
 # ─── CHECK 约束值集常量 (与 mb_core.schemas Literal 一一对齐) ─────
 #
