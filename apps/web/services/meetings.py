@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from typing import TYPE_CHECKING
 
 
 from mb_storage.sqlite_repo import (
     MeetingRecord,
     ProjectRecord,
+    copy_meeting_to_project as _copy_meeting_to_project,
     get_commitments_by_meeting,
     get_decisions_by_meeting,
     get_meeting,
@@ -19,6 +21,9 @@ from mb_storage.sqlite_repo import (
 )
 
 from apps.web.services.models import CommitmentsByState, MeetingDetail
+
+if TYPE_CHECKING:
+    from mb_storage.chroma_repo import ChromaRepo
 
 
 def list_ready_meetings(
@@ -110,3 +115,24 @@ def list_projects(
     """列所有项目 + 各项目 ready 会议数 (创建时间倒序), 供项目概览区展示."""
     with lock:
         return _list_projects(conn)
+
+
+def copy_meeting(
+    conn: sqlite3.Connection,
+    chroma: ChromaRepo,
+    *,
+    source_meeting_id: str,
+    target_project_id: str | None,
+    lock: threading.RLock,
+) -> str:
+    """把源会议复制到目标项目 (不跑 pipeline / 不调 LLM / 不重算向量)。
+
+    SQLite + Chroma 同 lock 内复制。返回新 meeting_id。
+    详见 sqlite_repo.copy_meeting_to_project + chroma_repo.copy_chunks_by_meeting。
+    """
+    with lock:
+        new_mid = _copy_meeting_to_project(conn, source_meeting_id, target_project_id)
+        from mb_storage.chroma_repo import copy_chunks_by_meeting
+
+        copy_chunks_by_meeting(chroma, source_meeting_id, new_mid, target_project_id)
+        return new_mid

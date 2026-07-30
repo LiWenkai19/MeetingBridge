@@ -57,6 +57,7 @@ __all__ = [
     "PreparedChunkUpsert",
     "StoredChunk",
     "close_chroma_repo",
+    "copy_chunks_by_meeting",
     "count_chunks",
     "delete_chunks_by_ids",
     "delete_chunks_by_meeting",
@@ -880,3 +881,75 @@ def delete_chunks_by_meeting(repo: ChromaRepo, meeting_id: str) -> None:
     """按 meeting_id 删除所有 Chroma chunks；这是显式破坏性原语，不是默认补偿。"""
     meeting = _require_nonblank("meeting_id", meeting_id)
     repo._collection.delete(where=cast(Where, {"meeting_id": meeting}))
+
+
+def copy_chunks_by_meeting(
+    repo: ChromaRepo,
+    source_meeting_id: str,
+    new_meeting_id: str,
+    new_project_id: str | None = None,
+) -> int:
+    """把源 meeting 的所有 Chroma chunks 复制到新 meeting_id (向量值不变, 不调 SiliconFlow)。
+
+    Task 39 会议复制方案 (ADR-010 Superseded): 与 sqlite_repo.copy_meeting_to_project 配对,
+    SQLite 行复制后由 caller 调本函数复制向量。省 SiliconFlow embedding 重算成本。
+
+    - 读源: collection.get(where={meeting_id: source}) 含 embeddings/metadatas/documents
+    - 改 ID: chunk_id 前缀 source -> new (REPLACE); metadata.meeting_id -> new;
+      metadata.project_id -> new_project_id (若提供)
+    - 向量值不变: 直接复用源 embedding (np.ndarray 不重算)
+    - upsert 新 chunk_id (新 meeting_id 下 ID 唯一, 不会与源冲突)
+
+    幂等: 同源同 new_meeting_id 二次调用 -> chunk_id 相同 -> upsert 覆盖 (无副作用)。
+    返回复制条数。
+    """
+    src = _require_nonblank("source_meeting_id", source_meeting_id)
+    new = _require_nonblank("new_meeting_id", new_meeting_id)
+    # 读源 chunks (含 embeddings)
+    result = repo._collection.get(
+        where=cast(Where, {"meeting_id": src}),
+        include=["embeddings", "metadatas", "documents"],
+    )
+    ids = result.get("ids") or []
+    if not ids:
+        _log.info(
+            "chroma.copy_chunks.empty source_meeting_id=%s (无 chunks, 可能是旧库或已删)",
+            src,
+        )
+        return 0
+    # embeddings 可能是 ndarray (chroma 返回), `arr or []` 会 ValueError, 用显式 None 检查
+    embeddings = result.get("embeddings")
+    if embeddings is None:
+        embeddings = []
+    metadatas = result.get("metadatas") or []
+    documents = result.get("documents") or []
+    if not (len(ids) == len(embeddings) == len(metadatas) == len(documents)):
+        raise ChromaResultError(
+            f"chroma copy 长度错位: ids={len(ids)} emb={len(embeddings)} "
+            f"meta={len(metadatas)} docs={len(documents)}"
+        )
+
+    # 改 ID 前缀 + metadata (向量和 document 不变)
+    new_ids: list[str] = [cid.replace(src, new) for cid in ids]
+    new_metadatas: list[dict[str, Any]] = []
+    for meta in metadatas:
+        m = dict(meta) if not isinstance(meta, dict) else meta.copy()
+        # chunk_id 不在 metadata 里 (是 record id), 但 meeting_id 在; 换前缀
+        m["meeting_id"] = new
+        if new_project_id is not None:
+            m["project_id"] = new_project_id
+        new_metadatas.append(m)
+
+    for start in range(0, len(new_ids), _UPSERT_BATCH_SIZE):
+        stop = start + _UPSERT_BATCH_SIZE
+        repo._collection.upsert(
+            ids=new_ids[start:stop],
+            embeddings=cast(PyEmbeddings, [list(v) for v in embeddings[start:stop]]),
+            metadatas=new_metadatas[start:stop],  # type: ignore[arg-type]  # dict[str,Any] vs chroma Metadata Mapping
+            documents=list(documents[start:stop]),
+        )
+    _log.info(
+        "chroma.copy_chunks.done source_meeting_id=%s new_meeting_id=%s count=%d",
+        src, new, len(new_ids),
+    )
+    return len(new_ids)

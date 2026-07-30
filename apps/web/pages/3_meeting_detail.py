@@ -4,7 +4,12 @@ from __future__ import annotations
 
 import streamlit as st
 
-from apps.web.services import ResourceContext, get_meeting_detail
+from apps.web.services import (
+    ResourceContext,
+    copy_meeting,
+    get_meeting_detail,
+    list_projects,
+)
 
 
 def main() -> None:
@@ -32,6 +37,27 @@ def main() -> None:
     m2.metric("状态", rec.status)
     m3.metric("发言条数", len(detail.utterances))
     m4.metric("决议", len(detail.decisions))
+
+    # ── 复制到其他项目 (复用 LLM 结果 + 向量, 不跑 pipeline) ──
+    with st.expander("复制到其他项目", expanded=False):
+        existing = list_projects(ctx.conn, lock=ctx.lock)
+        other_projects = [p.id for p in existing if p.id != rec.project_id]
+        if not other_projects:
+            st.caption("暂无其他项目可复制。先去导入页新建项目。")
+        else:
+            target = st.selectbox("目标项目", other_projects, key="copy_target_project")
+            if st.button("复制", type="secondary"):
+                try:
+                    new_mid = copy_meeting(
+                        ctx.conn,
+                        ctx.chroma,
+                        source_meeting_id=meeting_id,
+                        target_project_id=target,
+                        lock=ctx.lock,
+                    )
+                    st.success(f"已复制到项目 `{target}`，新会议 ID: `{new_mid}`")
+                except Exception as exc:
+                    st.error(f"复制失败: {type(exc).__name__}: {exc}")
 
     tab1, tab2, tab3 = st.tabs(["转写", "决议", "承诺"])
     with tab1:

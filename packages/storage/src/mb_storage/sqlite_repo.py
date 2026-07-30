@@ -124,6 +124,7 @@ from mb_core.schemas import (
     StateTransition,
     Utterance,
 )
+from mb_shared.ids import make_meeting_id
 
 from mb_storage.mappers import (
     CommitmentWithState,
@@ -1327,3 +1328,151 @@ def list_projects(conn: sqlite3.Connection) -> list[ProjectRecord]:
         )
         for row in rows
     ]
+
+
+# ─── Task 39: 会议复制到其他项目 (不动 schema 主键) ──────────────
+
+
+class MeetingCopyError(RuntimeError):
+    """会议复制失败 (源不存在 / 源未就绪 / 目标已有同 ID)。"""
+
+
+def copy_meeting_to_project(
+    conn: sqlite3.Connection,
+    source_meeting_id: str,
+    target_project_id: str | None,
+) -> str:
+    """把源会议完整复制到目标项目, 生成新 meeting_id, 不跑 pipeline / 不调 LLM。
+
+    复制语义 (ADR-010 Superseded -> 复制方案):
+    - 新 meeting_id = blake3(目标 project + 源 utterances 文本拼接)[:16]
+      (canonical 用 utterances.text 拼接, 与真实重导的 canonical 可能不同, 但副本独立
+      且同源同 target 二次复制幂等 -- 见 ADR-010 note)
+    - 所有子表 ID 前缀从旧 meeting_id 换成新 meeting_id (utterance_id / chunk_id /
+      decision_id / commitment_id / participant_id + 内部引用 supporting_utterance_ids /
+      parent_decision_id / source_utterance_id / evidence_chunk_id)
+    - 内容 (text / 摘要 / 决策 / 承诺) 完全不变
+    - 新行 status='ready' (直接就绪, 不经 ingested/saga)
+    - 源与副本独立: 删源不影响副本 (不同 meeting_id)
+
+    幂等: 同源同 target 二次复制 -> 新 meeting_id 相同 -> meetings.id PK 冲突 ->
+    返回 already exists 的新 meeting_id (不重复插入子表)。
+
+    事务: 单事务, 任一子步骤失败 rollback + raise MeetingCopyError。
+    Chroma 向量复制由 chroma_repo.copy_chunks_by_meeting 负责 (caller 调, 本函数只管 SQLite)。
+
+    并发契约: 同一 connection 读写须共用同一把 threading.RLock (与其他写函数一致)。
+    """
+    src = get_meeting(conn, source_meeting_id)
+    if src is None:
+        raise MeetingCopyError(f"源会议不存在: {source_meeting_id!r}")
+    if src.status != "ready":
+        raise MeetingCopyError(
+            f"源会议未就绪 (status={src.status!r}), 仅 ready 会议可复制"
+        )
+
+    # 新 meeting_id: 用目标 project + 源 utterances 文本拼接算 (副本独立 + 幂等)
+    src_utterances = get_utterances_by_meeting(conn, source_meeting_id)
+    canonical = "".join(u.text for u in src_utterances)
+    new_mid = make_meeting_id(canonical + "\x00" + (target_project_id or ""))
+
+    # 幂等: 目标已有同 ID 会议 -> 直接返回 (不重复插入)
+    if get_meeting(conn, new_mid) is not None:
+        _log.info(
+            "sqlite_repo.copy_meeting.skip target_meeting_id=%s 已存在 (幂等)",
+            new_mid,
+        )
+        return new_mid
+
+    old_mid = source_meeting_id
+    _log.info(
+        "sqlite_repo.copy_meeting.start src=%s -> new=%s project=%r",
+        old_mid, new_mid, target_project_id,
+    )
+
+    try:
+        conn.execute("BEGIN")
+        # 先确保目标 project 行存在 (meetings.project_id FK 指向 projects.id)
+        _ensure_project(conn, target_project_id)
+        # meetings (内容不变, 换 id + project_id; status 直接 ready)
+        conn.execute(
+            "INSERT INTO meetings "
+            "(id, project_id, title, started_at, source, raw_path, status, "
+            " meeting_date, meeting_date_source, meeting_timezone, meeting_date_expression,"
+            " meeting_summary, tldr_json, created_at) "
+            "SELECT ?, ?, title, started_at, source, raw_path, 'ready', "
+            "       meeting_date, meeting_date_source, meeting_timezone, "
+            "       meeting_date_expression, meeting_summary, tldr_json, "
+            "       strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+            "FROM meetings WHERE id = ?",
+            (new_mid, target_project_id, old_mid),
+        )
+
+        # participants: 换 id 前缀 + meeting_id
+        conn.execute(
+            "INSERT INTO participants (id, meeting_id, display_name, unified_person_id) "
+            "SELECT REPLACE(id, ?, ?), ?, display_name, unified_person_id "
+            "FROM participants WHERE meeting_id = ?",
+            (old_mid, new_mid, new_mid, old_mid),
+        )
+
+        # utterances: 换 id + meeting_id 前缀; speaker_id 指向新 participant (也已换前缀)
+        conn.execute(
+            "INSERT INTO utterances "
+            "(id, meeting_id, speaker_id, start_ts, end_ts, text, seq) "
+            "SELECT REPLACE(id, ?, ?), ?, REPLACE(speaker_id, ?, ?), "
+            "       start_ts, end_ts, text, seq "
+            "FROM utterances WHERE meeting_id = ?",
+            (old_mid, new_mid, new_mid, old_mid, new_mid, old_mid),
+        )
+        # FTS5 sync (与 _insert_utterances_batch 一致)
+        conn.execute(
+            "INSERT INTO utterances_fts (rowid, text) "
+            "SELECT rowid, text FROM utterances WHERE meeting_id = ?",
+            (new_mid,),
+        )
+
+        # decisions: 换 id + meeting_id + parent_decision_id + supporting_utterance_ids (JSON)
+        conn.execute(
+            "INSERT INTO decisions "
+            "(id, meeting_id, content, decision_type, confidence, made_by, "
+            " supporting_utterance_ids, quote, parent_decision_id, created_at) "
+            "SELECT REPLACE(id, ?, ?), ?, content, decision_type, confidence, made_by, "
+            "       REPLACE(supporting_utterance_ids, ?, ?), quote, "
+            "       REPLACE(parent_decision_id, ?, ?), "
+            "       strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+            "FROM decisions WHERE meeting_id = ?",
+            (old_mid, new_mid, new_mid, old_mid, new_mid, old_mid, new_mid, old_mid),
+        )
+
+        # commitments: 换 id + meeting_id + owner_participant_id + source_utterance_id +
+        # supporting_utterance_ids (JSON). current_state 保留 (副本继承状态).
+        conn.execute(
+            "INSERT INTO commitments "
+            "(id, meeting_id, owner_participant_id, content, due_date, current_state, "
+            " confidence, quote, supporting_utterance_ids, source_utterance_id, "
+            " deadline_expression, last_checked_at, created_at) "
+            "SELECT REPLACE(id, ?, ?), ?, REPLACE(owner_participant_id, ?, ?), "
+            "       content, due_date, current_state, confidence, quote, "
+            "       REPLACE(supporting_utterance_ids, ?, ?), "
+            "       REPLACE(source_utterance_id, ?, ?), deadline_expression, "
+            "       last_checked_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now') "
+            "FROM commitments WHERE meeting_id = ?",
+            (old_mid, new_mid, new_mid, old_mid, new_mid, old_mid, new_mid, old_mid, new_mid, old_mid),
+        )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        _log.error(
+            "sqlite_repo.copy_meeting.failed src=%s new=%s error=%s",
+            old_mid, new_mid, type(exc).__name__,
+        )
+        raise MeetingCopyError(
+            f"复制失败 src={old_mid!r} -> new={new_mid!r}: {type(exc).__name__}"
+        ) from exc
+
+    _log.info(
+        "sqlite_repo.copy_meeting.done src=%s -> new=%s project=%r",
+        old_mid, new_mid, target_project_id,
+    )
+    return new_mid

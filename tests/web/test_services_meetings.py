@@ -7,10 +7,20 @@ import threading
 
 import pytest
 
-from apps.web.services.meetings import get_meeting_detail, list_projects, list_ready_meetings
+from apps.web.services.meetings import (
+    copy_meeting,
+    get_meeting_detail,
+    list_projects,
+    list_ready_meetings,
+)
 from mb_core.pipeline import PipelineOutput, run_pipeline
+from mb_storage.chroma_repo import close_chroma_repo, count_chunks, open_chroma_repo
 from mb_storage.schema import close_database, open_database
-from mb_storage.sqlite_repo import compare_and_set_meeting_status, insert_meeting
+from mb_storage.sqlite_repo import (
+    compare_and_set_meeting_status,
+    get_utterances_by_meeting,
+    insert_meeting,
+)
 
 
 @pytest.fixture
@@ -164,4 +174,52 @@ def test_list_projects_ordering_desc(
         # newest-first means proj-second before proj-first.
         assert ids.index("proj-second") < ids.index("proj-first")
     finally:
+        close_database(conn)
+
+def test_copy_meeting_to_other_project(tmp_path, pipeline_output) -> None:
+    """复制源会议到其他项目: 新 meeting_id 不同, 内容一致, 幂等, 跨项目独立."""
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+    try:
+        # 源会议 ready, 归 proj1
+        src_mid = pipeline_output.raw.meeting_id
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        compare_and_set_meeting_status(conn, src_mid, expected="ingested", desired="ready")
+        src_uts = [u.text for u in get_utterances_by_meeting(conn, src_mid)]
+
+        # 复制到 proj2
+        new_mid = copy_meeting(
+            conn, chroma,
+            source_meeting_id=src_mid,
+            target_project_id="proj2",
+            lock=threading.RLock(),
+        )
+        assert new_mid != src_mid  # 不同 meeting_id
+        detail = get_meeting_detail(conn, new_mid, lock=threading.RLock())
+        assert detail is not None
+        assert detail.record.project_id == "proj2"
+        assert detail.record.status == "ready"  # 直接就绪
+        # 内容一致
+        new_uts = [u.text for u in get_utterances_by_meeting(conn, new_mid)]
+        assert new_uts == src_uts
+        # utterance id 前缀换成新 meeting_id
+        assert all(uid.startswith(new_mid) for uid in [u.utterance_id for u in get_utterances_by_meeting(conn, new_mid)])
+
+        # 幂等: 同源同 target 二次复制 -> 同 new_mid (不重复插入)
+        new_mid2 = copy_meeting(
+            conn, chroma,
+            source_meeting_id=src_mid,
+            target_project_id="proj2",
+            lock=threading.RLock(),
+        )
+        assert new_mid2 == new_mid
+
+        # 跨项目独立: proj2 列表有复制副本
+        proj2_meetings = list_ready_meetings(conn, lock=threading.RLock(), project_id="proj2")
+        assert [m.id for m in proj2_meetings] == [new_mid]
+        # Chroma: 源没走 saga persist (测试用 insert_meeting 只写 SQLite), 源 chunks=0;
+        # copy_chunks_by_meeting 读源空 -> 副本也 0 (不报错, 返回 0).
+        assert count_chunks(chroma) == 0
+    finally:
+        close_chroma_repo(chroma)
         close_database(conn)

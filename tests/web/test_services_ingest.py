@@ -273,3 +273,59 @@ def test_run_ingest_pipeline_passes_project_id_to_tracker(tmp_path, pipeline_out
     finally:
         close_chroma_repo(chroma)
         close_database(conn)
+
+def test_run_ingest_pipeline_preflight_skips_existing(tmp_path, pipeline_output) -> None:
+    """前置查重: 同文本已存在 ready 会议 -> 跳过 pipeline (pipeline_runner 不被调用)."""
+    from mb_shared.ids import make_meeting_id
+
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+    try:
+        # 先插一场 ready 会议 (用真实文本算 meeting_id, 与 ingest 前置查重一致)
+        text = "preflight dedup test transcript"
+        # pipeline_output fixture 的 meeting_id 基于 tiny_srt_multi, 与 text 不同;
+        # 这里直接 insert 这场会议, meeting_id 用 make_meeting_id(text) 让前置查重能命中
+        # (pipeline_output 的内容不重要, 我们只关心 meeting_id 能被前置查重匹配)
+        # 改 pipeline_output 的 meeting_id 不现实; 改用: insert 一场, meeting_id = make_meeting_id(text)
+        mid = make_meeting_id(text.lstrip("\ufeff"))
+        conn.execute("INSERT INTO projects (id, name) VALUES ('proj1', 'proj1')")
+        # 直接 SQL 插一行 ready 会议 (最小合法)
+        conn.execute(
+            "INSERT INTO meetings (id, project_id, title, status, meeting_summary, tldr_json, meeting_date_source) "
+            "VALUES (?, 'proj1', 'existing', 'ready', '', '[]', 'unknown')",
+            (mid,),
+        )
+        conn.commit()
+
+        events: queue.Queue[IngestProgress] = queue.Queue()
+        result_container: list[tuple[object | None, object | None]] = []
+
+        runner_called = []
+
+        async def runner(**kwargs):
+            runner_called.append(True)
+            return pipeline_output
+
+        run_ingest_pipeline(
+            text,
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=events,
+            pipeline_runner=runner,
+            result_container=result_container,  # type: ignore[arg-type]
+        )
+        # pipeline 未跑
+        assert runner_called == []
+        # done 事件 + 提示已存在
+        phases = []
+        while not events.empty():
+            phases.append(events.get())
+        assert phases[0].phase == "done"
+        assert "已存在" in phases[0].message
+        assert result_container == [(None, None)]
+    finally:
+        close_chroma_repo(chroma)
+        close_database(conn)

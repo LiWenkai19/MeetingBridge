@@ -18,6 +18,7 @@ from mb_llm.client import LLMClient
 from mb_retrieval.commitment_tracker import run_commitment_tracker
 from mb_shared.config import Settings
 from mb_shared.embedding import EmbeddingError, SiliconFlowEmbedding
+from mb_shared.ids import make_meeting_id
 from mb_storage.chroma_repo import ChromaRepo
 from mb_storage.saga import (
     MeetingRecoveryRequiredError,
@@ -26,6 +27,7 @@ from mb_storage.saga import (
     PersistenceFailedError,
     persist_meeting,
 )
+from mb_storage.sqlite_repo import get_meeting as _get_meeting
 
 from apps.web.services.models import IngestProgress
 
@@ -108,6 +110,45 @@ def run_ingest_pipeline(
     normalized_project_id = project_id.strip() if project_id is not None else None
     if normalized_project_id == "":
         normalized_project_id = None
+
+    # ── 前置查重 (Task 39): pipeline 跑之前算 meeting_id 查库 ──────
+    # meeting_id = blake3(转写文本去 BOM), 与 UploadAdapter.fetch 一致。命中 ready -> 跳过
+    # 整个 pipeline (省 ~3 分钟 LLM); ingested/failed -> 提示 reset; 未命中 -> 跑 pipeline。
+    # 注: meetings.id 是全局 PK (blake3 文本哈希), 同文本只能属一个项目; 跨项目需用"复制"。
+    try:
+        canonical = normalized_text.lstrip("﻿")
+        content_id = make_meeting_id(canonical)
+        with lock:
+            existing = _get_meeting(conn, content_id)
+        if existing is not None:
+            if existing.status == "ready":
+                _emit(
+                    events,
+                    phase="done",
+                    message=(
+                        f"此转写已存在 (meeting_id={content_id[:8]}…, "
+                        f"项目={existing.project_id or '无'})，跳过处理。"
+                        "如需归入其他项目，请在会议详情页用「复制」功能。"
+                    ),
+                    started_at=started_at,
+                )
+            else:
+                _emit(
+                    events,
+                    phase="error",
+                    message=(
+                        f"此转写已存在但状态为 {existing.status!r}，"
+                        "请前往会议列表页重置后重新导入。"
+                    ),
+                    started_at=started_at,
+                    error="duplicate_non_ready",
+                )
+            if result_container is not None:
+                result_container.append((None, None))
+            return
+    except Exception as exc:
+        _log.warning("web_ingest.preflight_check_failed error=%s", type(exc).__name__)
+        # 查重失败不阻断: 继续 pipeline (最坏情况是 pipeline 后 saga 再判一次)
 
     try:
         with lock:
