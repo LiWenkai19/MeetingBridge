@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-29 (Task 38 项目可见性: list_projects + 导入页 selectbox + 列表页项目概览区; 108 tests, 5 pages, ruff+mypy 双绿)
+- **最后更新**: 2026-07-29 (Task 39 会议复制+前置查重; ADR-010 Superseded; 110 tests, 5 pages, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -629,6 +629,13 @@ default. 若未来 Commitment 加 required 无 default 字段, `import mb_storag
   meetings 只统计 `status='ready'` (业务可见; ingested/failed 不计数); 空项目 (0 会议)
   也返回; 按 `created_at DESC` 排序 (最新在前)。`ProjectRecord(id/name/meeting_count/
   created_at)` frozen slots dataclass, name 目前默认 = id (Task 23 `_ensure_project`)。
+- **`copy_meeting_to_project(conn, source_meeting_id, target_project_id) -> str` (Task 39)**:
+  会议复制到其他项目 (不动 schema 主键, ADR-010 Superseded 方案)。读源会议全量 +
+  SQL `REPLACE(old_mid, new_mid)` 换所有 ID 前缀 (utterance/decision/commitment/
+  participant + 内部引用) + 插入新 project_id 下 + status 直接 ready + FTS5 sync。
+  新 meeting_id = `make_meeting_id(utterances 文本拼接 + target_project)` (与真实重导
+  canonical 可能不同, 但副本独立 + 同源同 target 幂等)。单事务, 失败 rollback +
+  `MeetingCopyError`。源需 ready。Chroma 向量复制由 `chroma_repo.copy_chunks_by_meeting` 负责。
 
 ### 3.17 `mb_storage.sqlite_repo` 查询路径 (Task 24)
 
@@ -688,6 +695,9 @@ default. 若未来 Commitment 加 required 无 default 字段, `import mb_storag
 - `get_chunks` / `get_chunk_ids`: typed hydrate + filter + 1..500 分页
 - `count_chunks`; `delete_chunks_by_ids` (operation-scoped primitive);
   `delete_chunks_by_meeting` (显式破坏性 primitive)
+- `copy_chunks_by_meeting(repo, source_meeting_id, new_meeting_id, new_project_id) -> int`
+  (Task 39): 读源 meeting chunks (含 embeddings) -> chunk_id 换前缀 + metadata.meeting_id
+  换新 + 向量值不变 upsert。不调 SiliconFlow。与 sqlite_repo.copy_meeting_to_project 配对。
 
 **项目自有返回类型**: `ChunkMetadata` / `StoredChunk` / `DenseChunkHit` frozen slots
 dataclass；不直接返回 `RetrievedChunk`（后者还需 SQLite meeting title/date 与 hybrid 分数）。
@@ -869,7 +879,7 @@ AST 强制); services 聚合 pipeline/embedding/saga/query/tracker/recovery。
   进度 + recovery 提示 + **project selectbox: 选已有/新建/不归属**) /
   `2_meeting_list` (**顶部项目概览区卡片 grid + 点击联动 sidebar selectbox** + ready 列表
   + stuck-meeting recovery 区, reset 按钮) /
-  `3_meeting_detail` (transcript/decisions/commitments tabs + 底部 Pass4 全局摘要) /
+  `3_meeting_detail` (transcript/decisions/commitments tabs + 底部 Pass4 全局摘要 + **「复制到其他项目」expander**) /
   `4_qa` (chat 风格跨会议 QA, sidebar project filter, 引用 popover, 调试 expander) /
   `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行, sidebar project filter)
 
@@ -1055,11 +1065,12 @@ asyncio.run(main())
 | 34 | 跨会议 QA + CitationEnforcer: `qa.ask_question` (hybrid_retrieve -> LLM `AnswerDraft` -> `_enforce_citations` 校验 source.chunk_id 必须在检索上下文, 幻觉则重试最多 2 轮注入错误重跑, 仍失败 degraded); 4_qa chat 页 (project filter + in-session history + 引用 popover + 调试 expander); 空语料/空输入降级 | apps/web/services/qa.py + pages/4_qa.py | 1 |
 | 35 | Commitment tracker 状态机: `run_commitment_tracker` (LLM 配对 open commitments vs 新会议 chunks -> StateTransition, 幻觉护栏: commitment_id/chunk_id 不在集合即跳过); `run_due_date_scan` (RULE: PENDING 超期 -> UNKNOWN); `append_state_transition` 同事务更新 `commitments.current_state`; `list_open_commitments` + `get_transitions_for_commitment`; `make_transition_id` (mb_shared.ids); **未自动挂 ingest** (仅测试调用, 见 §3.13/§3.22) | packages/retrieval/src/mb_retrieval/commitment_tracker.py + sqlite_repo.py + mb_shared/ids.py + tests/storage/test_commitment_tracker.py | 1 |
 | 36 | Commitment Kanban 看板: 5_kanban 页 4 列 (PENDING/DONE/MODIFIED/UNKNOWN) + metric 行 + per-commitment 卡片; `list_all_commitments` 按状态分组; `CommitmentsByState` model | apps/web/pages/5_kanban.py + services/{meetings,models}.py | 1 |
+| 39 | 会议复制+前置查重: `sqlite_repo.copy_meeting_to_project` (SQL REPLACE 换 ID 前缀, 单事务, 源需 ready, 直接 ready, 幂等) + `chroma_repo.copy_chunks_by_meeting` (向量值不变 upsert, 不调 SiliconFlow) + service `copy_meeting` facade + 3_meeting_detail 「复制到其他项目」按钮 + ingest 前置查重 (pipeline 前算 meeting_id 查库, 命中跳过省 3 分钟) | packages/storage/src/mb_storage/{sqlite_repo,chroma_repo}.py + apps/web/services/{meetings,__init__}.py + pages/3_meeting_detail.py + apps/web/services/ingest.py + tests/web/test_services_{meetings,ingest}.py + docs/adr/010 (Superseded) | 1 (暂免) |
 | bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 | 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **38 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38) 全部完成 + 4 bugfix; 108 tests pass**。"多场会议存进项目 -> 综合分析"闭环: ingest 归项目 + 跨会议 QA (带引用) + 承诺自动跨会议追踪 + 列表/看板按项目筛 + **项目可见性 (list_projects + selectbox + 概览区)**。**注: Task 31-38 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+**累计**: **39 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39) 全部完成 + 4 bugfix; 110 tests pass**。"多场会议存进项目 -> 综合分析"闭环 + 会议复制 (跨项目复用 LLM 结果, 不跑 pipeline) + 前置查重 (省 3 分钟)。**注: Task 31-39 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1336,3 +1347,19 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   落地: sqlite_repo.py + services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py
   + tests/web/test_services_meetings.py (3 新用例: 空/只算ready/排序)。
   **108 tests pass (新 3), ruff 0, mypy 0。** 项目成为一等可见公民。
+- 2026-07-29 · **Task 39 会议复制 + 前置查重** (ADR-010 Superseded):
+  用户需求"同一场会议可属不同项目"。合成主键方案 (6 表重建+110 处查询改+200+测试改) 风险过高
+  (SQLite FK 必须指向唯一列, meetings.id 降级后子表 FK 全失效), 改用**复制方案**:
+  (1) `sqlite_repo.copy_meeting_to_project(conn, src_mid, target_project_id)`: 读源会议全量 +
+      SQL REPLACE(old_mid, new_mid) 换所有 ID 前缀 (utterance/decision/commitment/participant +
+      内部引用 supporting_utterance_ids/parent_decision_id/source_utterance_id) + 插入新 project_id
+      下 + status 直接 ready + FTS5 sync; 单事务失败 rollback; 源需 ready; 幂等 (同源同 target 二次复制算出同 new_mid)。
+  (2) `chroma_repo.copy_chunks_by_meeting`: 读源 chunks (含 embeddings) -> chunk_id 换前缀 +
+      metadata.meeting_id 换新 -> 向量值不变 upsert (不调 SiliconFlow)。
+  (3) `3_meeting_detail` 加「复制到其他项目」expander (selectbox 选目标项目 + 按钮)。
+  (4) ingest 前置查重: pipeline 前算 meeting_id 查库, 命中 ready 跳过 pipeline 省 3 分钟,
+      命中 ingested/failed 提示 reset (省 API 成本)。
+  ADR-010 标 Superseded (原合成主键设计保留作参考, make_meeting_pk + RawTranscript.meeting_pk
+  字段保留 additive)。落地: sqlite_repo.py + chroma_repo.py + services/{meetings,__init__,ingest}.py
+  + pages/3_meeting_detail.py + tests/web/test_services_{meetings,ingest}.py (新 2 用例)。
+  **110 tests pass (新 2), ruff 0, mypy 0。** 复用 LLM 结果+向量, 不跑 pipeline。
