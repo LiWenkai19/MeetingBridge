@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-29 (Task 39 会议复制+前置查重; ADR-010 Superseded; 110 tests, 5 pages, ruff+mypy 双绿)
+- **最后更新**: 2026-07-30 (Task 41 项目页 + 从其他项目导入 + 列表点击进详情; 6 pages; 112 tests, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -1066,11 +1066,13 @@ asyncio.run(main())
 | 35 | Commitment tracker 状态机: `run_commitment_tracker` (LLM 配对 open commitments vs 新会议 chunks -> StateTransition, 幻觉护栏: commitment_id/chunk_id 不在集合即跳过); `run_due_date_scan` (RULE: PENDING 超期 -> UNKNOWN); `append_state_transition` 同事务更新 `commitments.current_state`; `list_open_commitments` + `get_transitions_for_commitment`; `make_transition_id` (mb_shared.ids); **未自动挂 ingest** (仅测试调用, 见 §3.13/§3.22) | packages/retrieval/src/mb_retrieval/commitment_tracker.py + sqlite_repo.py + mb_shared/ids.py + tests/storage/test_commitment_tracker.py | 1 |
 | 36 | Commitment Kanban 看板: 5_kanban 页 4 列 (PENDING/DONE/MODIFIED/UNKNOWN) + metric 行 + per-commitment 卡片; `list_all_commitments` 按状态分组; `CommitmentsByState` model | apps/web/pages/5_kanban.py + services/{meetings,models}.py | 1 |
 | 39 | 会议复制+前置查重: `sqlite_repo.copy_meeting_to_project` (SQL REPLACE 换 ID 前缀, 单事务, 源需 ready, 直接 ready, 幂等) + `chroma_repo.copy_chunks_by_meeting` (向量值不变 upsert, 不调 SiliconFlow) + service `copy_meeting` facade + 3_meeting_detail 「复制到其他项目」按钮 + ingest 前置查重 (pipeline 前算 meeting_id 查库, 命中跳过省 3 分钟) | packages/storage/src/mb_storage/{sqlite_repo,chroma_repo}.py + apps/web/services/{meetings,__init__}.py + pages/3_meeting_detail.py + apps/web/services/ingest.py + tests/web/test_services_{meetings,ingest}.py + docs/adr/010 (Superseded) | 1 (暂免) |
+| 40 | 事项人工审核: `delete_commitment` (单事务删 commitment + 连带删 state_transitions 历史) + `delete_decision` (单条删) + service facade + 3_meeting_detail 决议/承诺 tab 加删除按钮 (LLM 误抽如"打开摄像头"用户直接删) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/3_meeting_detail.py + tests/web/test_services_meetings.py | 1 (暂免) |
+| 41 | 项目页 + 从其他项目导入 + 列表点击进详情: 新增 `6_projects.py` 页 (项目列表视图: 卡片grid+新建项目; 项目详情视图: 本项目会议列表+「从其他项目导入」selectbox 选源会议 copy_meeting 过来); 2_meeting_list 会议标题改按钮点击 switch_page 跳详情页 (st.query_params 传 meeting_id, 详情页已支持读); streamlit_app 注册第 6 页导航; test_page_imports 白名单加 pathlib | apps/web/pages/{6_projects,2_meeting_list}.py + streamlit_app.py + tests/web/test_page_imports.py | 1 (暂免) |
 | bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 | 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **39 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39) 全部完成 + 4 bugfix; 110 tests pass**。"多场会议存进项目 -> 综合分析"闭环 + 会议复制 (跨项目复用 LLM 结果, 不跑 pipeline) + 前置查重 (省 3 分钟)。**注: Task 31-39 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+**累计**: **41 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41) 全部完成 + 4 bugfix; 112 tests pass**。项目页 + 跨项目导入 + 列表点击进详情。**注: Task 31-41 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1363,3 +1365,28 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   字段保留 additive)。落地: sqlite_repo.py + chroma_repo.py + services/{meetings,__init__,ingest}.py
   + pages/3_meeting_detail.py + tests/web/test_services_{meetings,ingest}.py (新 2 用例)。
   **110 tests pass (新 2), ruff 0, mypy 0。** 复用 LLM 结果+向量, 不跑 pipeline。
+- 2026-07-30 · **Task 40 事项人工审核** (方式 B: 入库后可删):
+  LLM 提取 decisions/commitments 会误抽 (如 "打开摄像头" 被当成 commitment 待办)。
+  不拆分 ingest 原子流程, 在会议详情页给每条 decision/commitment 加删除按钮, 误抽直接删。
+  (1) `sqlite_repo.delete_commitment(conn, cid)`: 单事务删 commitment + 连带删 state_transitions
+      历史 (用户已确认连带删); 不存在 no-op 返回 False (幂等)。不更新 Chroma has_commitment
+      flag (检索优化项非正确性项, QA 按内容检索不靠 flag; 记 §7 近似)。
+  (2) `sqlite_repo.delete_decision(conn, did)`: 单条删; child 的 parent_decision_id
+      因 ON DELETE SET NULL 变 NULL。
+  (3) service facade delete_commitment/delete_decision (with lock) + __init__ 导出。
+  (4) 3_meeting_detail 决议/承诺 tab 每条加「删除」按钮 (columns 布局, 文字左按钮右)。
+  落地: sqlite_repo.py + services/{meetings,__init__}.py + pages/3_meeting_detail.py
+  + tests/web/test_services_meetings.py (新 2 用例: cascade history / 不影响其他)。
+  **112 tests pass (新 2), ruff 0, mypy 0。** 误抽事项用户可一键删除。
+- 2026-07-30 · **Task 41 项目页 + 从其他项目导入 + 列表点击进详情**:
+  痛点: (1) 会议列表无点击入口, 要手复制 meeting_id; (2) 复制功能藏在详情页, 用户希望
+  反向在目标项目点"从其他项目导入"。
+  (1) 新增 `6_projects.py` 页 (侧边栏第 6 页 "项目"): 项目列表视图 (新建项目 + 卡片grid,
+  每卡「进入」/「导入」按钮) + 项目详情视图 (本项目会议列表 + 「从其他项目导入」展开区:
+  selectbox 列其他项目所有 ready 会议, 选源 copy_meeting 到本项目)。两视图用 st.query_params
+  project_id 切换。
+  (2) 2_meeting_list 会议标题改 `st.button`, 点击设 query_params[meeting_id] + st.switch_page
+  跳 3_meeting_detail (详情页已支持读 query_params)。
+  (3) test_page_imports 白名单加 pathlib (page 用 Path 构造 switch_page 路径)。
+  落地: apps/web/pages/{6_projects,2_meeting_list}.py + streamlit_app.py + tests/web/test_page_imports.py。
+  **112 tests pass, ruff 0, mypy 0 (47 files)。6 pages。**
