@@ -351,6 +351,10 @@ class RawTranscript(MBBaseModel):
     """
 
     meeting_id: str = Field(..., pattern=MEETING_ID_PATTERN)
+    # Task 39 / ADR-010: 合成业务主键 (project_id + meeting_id). pipeline 不填 (None),
+    # ingest service 在 persist 前用 make_meeting_pk(project_id, meeting_id) 合成并写入.
+    # None 表示尚未绑定项目 (无项目会议用空串占位, 见 make_meeting_pk).
+    meeting_pk: str | None = Field(default=None, pattern=MEETING_ID_PATTERN)
     source: SourceInfo
     meta: MeetingMeta
     utterances: list[Utterance] = Field(...)

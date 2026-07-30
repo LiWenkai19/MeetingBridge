@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-29 (Task 37 综合分析闭环: tracker 挂 ingest + 列表/看板 project filter; 105 tests, 5 pages, ruff+mypy 双绿)
+- **最后更新**: 2026-07-29 (Task 38 项目可见性: list_projects + 导入页 selectbox + 列表页项目概览区; 108 tests, 5 pages, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -625,6 +625,10 @@ default. 若未来 Commitment 加 required 无 default 字段, `import mb_storag
   追加 state_transitions 行 + 同事务更新 `commitments.current_state` (RULE/LLM trigger 通用)。
 - **`list_open_commitments(conn, *, project_id=None)` / `get_transitions_for_commitment`**
   (Task 35): tracker 输入端 + 历史查询。
+- **`list_projects(conn) -> list[ProjectRecord]` (Task 38)**: 项目可见性查询。LEFT JOIN
+  meetings 只统计 `status='ready'` (业务可见; ingested/failed 不计数); 空项目 (0 会议)
+  也返回; 按 `created_at DESC` 排序 (最新在前)。`ProjectRecord(id/name/meeting_count/
+  created_at)` frozen slots dataclass, name 目前默认 = id (Task 23 `_ensure_project`)。
 
 ### 3.17 `mb_storage.sqlite_repo` 查询路径 (Task 24)
 
@@ -861,12 +865,13 @@ AST 强制); services 聚合 pipeline/embedding/saga/query/tracker/recovery。
   2 轮, 把错误注入 prompt 重跑; 仍失败 -> degraded Answer); 空语料库/空输入走降级分支
 - **`recovery.reset_meeting()`**: 删 stuck (ingested/failed) 会议 (SQLite `delete_meeting`
   级联 + Chroma `delete_chunks_by_meeting`), **拒绝 ready 会议**; 供 list 页 reset 按钮
-- **Pages** (5 个, 全部支持 sidebar project filter): `1_ingest` (粘贴/上传 + 隐私 consent +
-  进度 + recovery 提示 + project_id 输入) /
-  `2_meeting_list` (ready 列表 + stuck-meeting recovery 区, reset 按钮, **project filter**) /
+- **Pages** (5 个, 全部支持 project filter): `1_ingest` (粘贴/上传 + 隐私 consent +
+  进度 + recovery 提示 + **project selectbox: 选已有/新建/不归属**) /
+  `2_meeting_list` (**顶部项目概览区卡片 grid + 点击联动 sidebar selectbox** + ready 列表
+  + stuck-meeting recovery 区, reset 按钮) /
   `3_meeting_detail` (transcript/decisions/commitments tabs + 底部 Pass4 全局摘要) /
-  `4_qa` (chat 风格跨会议 QA, project filter, 引用 popover, 调试 expander) /
-  `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行, **project filter**)
+  `4_qa` (chat 风格跨会议 QA, sidebar project filter, 引用 popover, 调试 expander) /
+  `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行, sidebar project filter)
 
 ---
 
@@ -995,6 +1000,7 @@ asyncio.run(main())
 | **W4 · QA** | 32-34 | ✅ 全部完成 (Pass4 持久化 / recovery reset / 跨会议 QA + CitationEnforcer) |
 | **W5 · Tracker** | 35-36 | ✅ 全部完成 (commitment 状态机 LLM+RULE + Kanban 看板) |
 | **W5.5 · 综合分析闭环** | 37 | ✅ 完成 (tracker 挂 ingest + 列表/看板 project filter) |
+| **W5.6 · 项目可见性** | 38 | ✅ 完成 (list_projects 查询 + 导入页 selectbox + 列表页项目概览区) |
 
 ### 6.2 已完成 Task 明细
 
@@ -1051,8 +1057,9 @@ asyncio.run(main())
 | 36 | Commitment Kanban 看板: 5_kanban 页 4 列 (PENDING/DONE/MODIFIED/UNKNOWN) + metric 行 + per-commitment 卡片; `list_all_commitments` 按状态分组; `CommitmentsByState` model | apps/web/pages/5_kanban.py + services/{meetings,models}.py | 1 |
 | bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
+| 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **37 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37) 全部完成 + 4 bugfix; 105 tests pass**。"多场会议存进项目 -> 综合分析"闭环: ingest 归项目 + 跨会议 QA (带引用) + 承诺自动跨会议追踪 + 列表/看板按项目筛。**注: Task 31-37 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+**累计**: **38 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38) 全部完成 + 4 bugfix; 108 tests pass**。"多场会议存进项目 -> 综合分析"闭环: ingest 归项目 + 跨会议 QA (带引用) + 承诺自动跨会议追踪 + 列表/看板按项目筛 + **项目可见性 (list_projects + selectbox + 概览区)**。**注: Task 31-38 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1081,6 +1088,7 @@ asyncio.run(main())
 - ✅ Task 35: Commitment tracker 状态机 (LLM 配对 + RULE 超期扫描; 未自动挂 ingest)
 - ✅ Task 36: Commitment Kanban 看板 (5_kanban 4 列)
 - ✅ Task 37: 综合分析闭环 (tracker 挂 ingest + 列表/看板 project filter)
+- ✅ Task 38: 项目可见性 (list_projects + 导入页 selectbox + 列表页项目概览区)
 
 **下一步 (待办, 未实现)**:
 - 清技术债: 29 ruff errors + 2 mypy errors (§7.4, Task 31-36/bugfix PR 合并后回归) **[已清 2026-07-28]**
@@ -1315,3 +1323,16 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   tests/web/test_services_ingest.py (happy path 改 + 3 新用例)。
   **105 tests pass (新 3), ruff 0, mypy 0。** "多场会议存进项目 -> 综合分析"闭环:
   ingest 归项目 + 跨会议 QA (带引用) + 承诺自动跨会议追踪 + 列表/看板按项目筛。
+- 2026-07-29 · **Task 38 项目可见性**:
+  用户试用发现: 导入页 project_id 是裸 text_input, 拼错即静默建新项目 (`_ensure_project`
+  INSERT OR IGNORE), 且无项目列表页/查询函数。
+  (1) `sqlite_repo.list_projects(conn) -> list[ProjectRecord]`: LEFT JOIN meetings 只算
+      status='ready' (ingested/failed 不计数), 空项目也返回, created_at DESC。`ProjectRecord`
+      (id/name/meeting_count/created_at) frozen slots。
+  (2) service facade `list_projects(conn, *, lock)` + `__init__.py` 导出。
+  (3) 1_ingest text_input -> selectbox (不归属/已有项目/➕新建), 杜绝拼错分家。
+  (4) 2_meeting_list 顶部加项目概览区卡片 grid (name + meeting_count + 筛选按钮, 点击联动
+      sidebar selectbox); sidebar text_input -> selectbox (全部/项目们)。
+  落地: sqlite_repo.py + services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py
+  + tests/web/test_services_meetings.py (3 新用例: 空/只算ready/排序)。
+  **108 tests pass (新 3), ruff 0, mypy 0。** 项目成为一等可见公民。

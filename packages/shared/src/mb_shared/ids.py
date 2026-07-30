@@ -64,6 +64,23 @@ def make_meeting_id(canonical_content: bytes | str) -> str:
     return blake3_short(canonical_content, n=16)
 
 
+def make_meeting_pk(project_id: str | None, meeting_id: str) -> str:
+    """生成合成业务主键 meeting_pk (ADR-010)。
+
+    meeting_pk = blake3(project_id + NUL + meeting_id)[:16]; NUL 字节防拼接碰撞。
+    - 同一段转写不同项目 -> 不同 pk -> 各存一行 (支持"同会议多项目")
+    - 同项目同转写 -> 同 pk -> 前置查重命中 (省 3 分钟 pipeline)
+    - project_id=None 与 "" 归一 (都算"无项目", 空串占位)
+
+    meeting_pk 作 meetings 逻辑主键 (子表外键 + Chroma metadata 锚点);
+    meeting_id 降级为内容指纹 (chunk_id/utterance_id 前缀 + 检索锚点)。
+    输出 16 hex, 复用 MEETING_ID_PATTERN 校验。
+    """
+    _validate_meeting_id(meeting_id)
+    proj = (project_id or "").strip()
+    return blake3_short(f"{proj}\x00{meeting_id}", n=16)
+
+
 def _validate_meeting_id(meeting_id: str) -> None:
     """内部: 校验 meeting_id 长度和字符集,防止 ID 工厂被非法 meeting_id 污染。"""
     if len(meeting_id) != 16:
@@ -141,6 +158,7 @@ __all__ = [
     "make_commitment_id",
     "make_decision_id",
     "make_meeting_id",
+    "make_meeting_pk",
     "make_transition_id",
     "make_utterance_id",
 ]
