@@ -749,6 +749,21 @@ class DecisionAncestor:
     depth: int
 
 
+@dataclass(frozen=True, slots=True)
+class ProjectRecord:
+    """projects 表的只读投影, 含 ready 会议计数 (业务可见)。
+
+    `meeting_count` 只统计 status='ready' 的会议 (ingested/failed 是 recovery
+    中间态, 不在项目概览膨胀计数)。LEFT JOIN 保证空项目 (0 会议) 也返回。
+    `name` 目前等于 `id` (Task 23 `_ensure_project` 默认 name=id); 改名是后续活。
+    """
+
+    id: str
+    name: str
+    meeting_count: int
+    created_at: datetime
+
+
 # ─── Task 24: 查询 helpers ──────────────────────────────────────
 
 
@@ -1276,5 +1291,39 @@ def get_decision_ancestors(
     )
     return [
         DecisionAncestor(decision=row_to_decision(row), depth=row["ancestor_depth"])
+        for row in rows
+    ]
+
+
+# ─── Task 38: 项目可见性 ──────────────────────────────────────
+
+
+def list_projects(conn: sqlite3.Connection) -> list[ProjectRecord]:
+    """列所有项目 + 各项目 ready 会议数, 按创建时间倒序 (最新在前).
+
+    LEFT JOIN meetings 只统计 status='ready' (业务可见); ingested/failed 不计数.
+    空项目 (0 ready 会议) 也返回. 不分页 (项目数预期小).
+
+    并发契约同其他查询: 同一 connection 读写须共用同一把 `threading.RLock`.
+    """
+    rows = _execute_rows(
+        conn,
+        """
+        SELECT p.id, p.name, p.created_at,
+               COUNT(m.id) AS meeting_count
+        FROM projects AS p
+        LEFT JOIN meetings AS m
+               ON m.project_id = p.id AND m.status = 'ready'
+        GROUP BY p.id, p.name, p.created_at
+        ORDER BY p.created_at DESC, p.id DESC
+        """,
+    )
+    return [
+        ProjectRecord(
+            id=row["id"],
+            name=row["name"],
+            meeting_count=row["meeting_count"],
+            created_at=sql_to_dt(row["created_at"]),
+        )
         for row in rows
     ]

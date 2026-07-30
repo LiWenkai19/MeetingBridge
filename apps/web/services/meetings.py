@@ -8,12 +8,14 @@ import threading
 
 from mb_storage.sqlite_repo import (
     MeetingRecord,
+    ProjectRecord,
     get_commitments_by_meeting,
     get_decisions_by_meeting,
     get_meeting,
     get_utterances_by_meeting,
     list_meetings as _list_meetings,
     list_open_commitments,
+    list_projects as _list_projects,
 )
 
 from apps.web.services.models import CommitmentsByState, MeetingDetail
@@ -98,3 +100,13 @@ def list_all_commitments(
             state = "PENDING"
         result[state].append(entry)
     return result
+
+
+def list_projects(
+    conn: sqlite3.Connection,
+    *,
+    lock: threading.RLock,
+) -> list[ProjectRecord]:
+    """列所有项目 + 各项目 ready 会议数 (创建时间倒序), 供项目概览区展示."""
+    with lock:
+        return _list_projects(conn)

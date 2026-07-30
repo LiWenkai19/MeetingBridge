@@ -23,12 +23,17 @@ from mb_core.schemas import Pass4Result, RawTranscript
 _PASS4_RAW_CHAR_LIMIT = 40_000
 
 
-# W1 占位 prompt template (含 "JSON" 字样, ADR-005 硬要求)
+# W1 prompt (含 "JSON" 字样, ADR-005 硬要求)。
+# 字数契约: schema min_length=300 max_length=2500 (冻结, W1 永久基座)。DeepSeek 对短会议
+# 倾向于返回 < 300 字的精炼摘要触发反哺重试 (且重试不会凑字数, 仍失败)。prompt 必须把
+# "至少 300 字"作为硬要求点破, 并给目标区间 400-600 字 + 结构提示让 LLM 有内容可写。
 _PASS4_PROMPT_TEMPLATE = """\
-你是会议分析助手。请对以下会议转写做全局摘要, 输出严格符合 schema 的 JSON:
+你是会议分析助手。请对以下会议转写做全局摘要, 输出严格符合 schema 的 JSON。
 
-- **meeting_summary**: 300-500 字精炼摘要 (**必须 300-2500 字**, schema 硬约束);
-  用最少的字覆盖: 会议主题、1-2 个关键决议、主要遗留问题。不要复述议程或逐段总结。
+- **meeting_summary**: 会议全局摘要。**硬性要求: 字数必须在 300 到 2500 字之间
+  (schema 强制, 低于 300 字会被拒绝并重试)。** 目标 400-600 字。摘要应包含:
+  会议背景与主题、主要讨论的几个议题 (每议题一两句)、达成的关键决议、遗留问题与后续。
+  可以适当展开议题的来龙去脉, 不要为了精炼而写得过短; 宁可详细也不要低于 300 字。
 - **tldr**: **恰好 3 条**要点 (每条 20-80 字), 简洁提炼会议最重要的 3 个信息
 
 **必须以 JSON 输出**, 严格匹配 schema。
@@ -43,7 +48,7 @@ _PASS4_PROMPT_TEMPLATE = """\
 
 {utterances_block}
 
-请输出 JSON:
+请输出 JSON (meeting_summary 务必达到 300 字以上):
 """
 
 

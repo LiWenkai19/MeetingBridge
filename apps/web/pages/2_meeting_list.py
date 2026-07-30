@@ -6,10 +6,13 @@ import streamlit as st
 
 from apps.web.services import (
     ResourceContext,
+    list_projects,
     list_ready_meetings,
     list_stuck_meetings,
     reset_meeting,
 )
+
+_ALL = "全部"
 
 
 def main() -> None:
@@ -18,15 +21,36 @@ def main() -> None:
 
     ctx: ResourceContext = st.session_state["resource_ctx"]
 
-    # ── Project filter ──
-    project_id = st.sidebar.text_input(
-        "项目 ID（可选）",
-        placeholder="限定项目范围",
-        key="meeting_list_project_id",
+    # ── 项目概览区 (顶部) ──────────────────────────────────────
+    # 卡片 grid 展示所有项目 + ready 会议数; 点击筛选按钮 -> 设 sidebar filter。
+    projects = list_projects(ctx.conn, lock=ctx.lock)
+    project_ids = [p.id for p in projects]
+    if projects:
+        st.subheader("项目概览")
+        cols = st.columns(min(len(projects), 4))
+        for i, proj in enumerate(projects):
+            col = cols[i % len(cols)]
+            with col:
+                with st.container(border=True):
+                    st.markdown(f"**{proj.name}**")
+                    st.metric("会议数", proj.meeting_count)
+                    st.caption(f"`{proj.id}`")
+                    if st.button("筛选", key=f"proj_filter_{proj.id}"):
+                        st.session_state["meeting_list_project_choice"] = proj.id
+                        st.rerun()
+        st.divider()
+
+    # ── Project filter (sidebar selectbox, 与卡片联动) ──
+    filter_options = [_ALL, *project_ids]
+    prev_choice = st.session_state.get("meeting_list_project_choice", _ALL)
+    index = filter_options.index(prev_choice) if prev_choice in filter_options else 0
+    choice = st.sidebar.selectbox(
+        "项目筛选",
+        filter_options,
+        index=index,
+        key="meeting_list_project_choice",
     )
-    normalized_project = project_id.strip() if project_id else None
-    if normalized_project == "":
-        normalized_project = None
+    normalized_project = None if choice == _ALL else choice
 
     # ── Ready meetings ──
     meetings = list_ready_meetings(

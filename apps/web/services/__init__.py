@@ -5,6 +5,7 @@ from apps.web.services.lifecycle import ResourceContext, close_resources, init_r
 from apps.web.services.meetings import (
     get_meeting_detail,
     list_all_commitments,
+    list_projects,
     list_ready_meetings,
     list_stuck_meetings,
 )
@@ -22,6 +23,7 @@ __all__ = [
     "get_meeting_detail",
     "init_resources",
     "list_all_commitments",
+    "list_projects",
     "list_ready_meetings",
     "list_stuck_meetings",
     "reset_meeting",

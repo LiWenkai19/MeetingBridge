@@ -10,6 +10,7 @@ import streamlit as st
 from apps.web.services import (
     IngestProgress,
     ResourceContext,
+    list_projects,
     run_ingest_pipeline,
 )
 
@@ -83,8 +84,19 @@ def main() -> None:
         st.error(f"转写文本最长 {_MAX_TEXT_CHARS} 字，当前 {len(final_text)} 字。")
         final_text = ""
 
-    project_id = st.text_input("项目 ID（可选）", placeholder="留空表示不归属项目")
-    normalized_project_id = project_id.strip() if project_id and project_id.strip() else None
+    # ── 项目选择: 选已有 / 新建 / 不归属 ──────────────────────────
+    # selectbox 列出已建项目, 避免用户靠记忆敲字符串拼错导致静默建新项目。
+    existing_projects = list_projects(ctx.conn, lock=ctx.lock)
+    project_ids = [p.id for p in existing_projects]
+    options = ["（不归属项目）", *project_ids, "➕ 新建项目…"]
+    choice = st.selectbox("项目", options, index=0, key="ingest_project_choice")
+    if choice == "➕ 新建项目…":
+        new_id = st.text_input("新项目 ID", placeholder="如 proj-q3")
+        normalized_project_id = new_id.strip() if new_id and new_id.strip() else None
+    elif choice == "（不归属项目）":
+        normalized_project_id = None
+    else:
+        normalized_project_id = choice
 
     disabled = not final_text
     if st.button("导入并持久化", disabled=disabled, type="primary"):
