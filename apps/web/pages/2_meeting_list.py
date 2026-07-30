@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import streamlit as st
 
 from apps.web.services import (
@@ -13,6 +15,7 @@ from apps.web.services import (
 )
 
 _ALL = "全部"
+_DETAIL_PAGE = Path(__file__).resolve().parent / "3_meeting_detail.py"
 
 
 def main() -> None:
@@ -63,7 +66,10 @@ def main() -> None:
     for meeting in meetings:
         with st.container(border=True):
             col1, col2, col3, col4 = st.columns([3, 1, 1, 1])
-            col1.markdown(f"**{meeting.title or '未命名会议'}**")
+            if col1.button(meeting.title or "未命名会议", key=f"open_{meeting.id}", use_container_width=True):
+                st.session_state["pending_meeting_id"] = meeting.id
+                st.query_params["meeting_id"] = meeting.id
+                st.switch_page(str(_DETAIL_PAGE))
             col2.markdown(f"`{meeting.id[:8]}…`")
             col3.caption(f"日期: {meeting.meeting_date or '—'}")
             col4.caption(f"来源: {meeting.source or '—'}")

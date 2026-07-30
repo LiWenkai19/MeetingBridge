@@ -8,7 +8,7 @@ from pathlib import Path
 
 def test_pages_only_import_web_services_and_streamlit() -> None:
     pages_dir = Path(__file__).resolve().parents[2] / "apps" / "web" / "pages"
-    stdlib_allowed = {"__future__", "queue", "threading"}
+    stdlib_allowed = {"__future__", "pathlib", "queue", "threading"}
     violations: list[str] = []
     for path in pages_dir.glob("*.py"):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))

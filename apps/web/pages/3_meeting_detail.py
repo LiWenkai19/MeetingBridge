@@ -7,6 +7,8 @@ import streamlit as st
 from apps.web.services import (
     ResourceContext,
     copy_meeting,
+    delete_commitment,
+    delete_decision,
     get_meeting_detail,
     list_projects,
 )
@@ -18,12 +20,15 @@ def main() -> None:
 
     ctx: ResourceContext = st.session_state["resource_ctx"]
 
-    meeting_id = st.query_params.get("meeting_id")
+    # 优先读 query_params (switch_page 传), 兜底 session_state (跨 navigation 保留更可靠)
+    meeting_id = st.query_params.get("meeting_id") or st.session_state.get("pending_meeting_id")
     if not meeting_id:
         meeting_id = st.text_input("会议 ID", placeholder="输入 16 位 meeting_id")
         if not meeting_id:
-            st.info("输入 meeting_id，或在导入页面完成导入后自动填入。")
+            st.info("在「会议列表」或「项目」页点击会议标题即可进入详情。")
             return
+    # 记到 session_state, 用户在详情页内交互 (删除/复制) 触发 rerun 时不丢
+    st.session_state["pending_meeting_id"] = meeting_id
 
     detail = get_meeting_detail(ctx.conn, meeting_id, lock=ctx.lock)
     if detail is None:
@@ -68,19 +73,33 @@ def main() -> None:
     with tab2:
         for d in detail.decisions:
             with st.container(border=True):
-                st.markdown(f"**{d.statement}**")
-                st.caption(
+                col_text, col_btn = st.columns([6, 1])
+                col_text.markdown(f"**{d.statement}**")
+                col_text.caption(
                     f"类型: `{d.decision_type}` · 置信: {d.confidence:.2f} · "
                     f"做出方: {', '.join(d.made_by)}"
                 )
+                if col_btn.button("删除", key=f"del_dec_{d.id}", type="secondary"):
+                    if delete_decision(ctx.conn, decision_id=d.id, lock=ctx.lock):
+                        st.toast("已删除该决议")
+                        st.rerun()
+                    else:
+                        st.toast("删除失败，请刷新后重试")
     with tab3:
         for c in detail.commitments:
             with st.container(border=True):
                 cmt = c.commitment
-                st.markdown(f"**{cmt.owner}** → {cmt.action}")
-                st.caption(
+                col_text, col_btn = st.columns([6, 1])
+                col_text.markdown(f"**{cmt.owner}** → {cmt.action}")
+                col_text.caption(
                     f"截止: {cmt.deadline or '未指定'} · 置信: {cmt.confidence:.2f}"
                 )
+                if col_btn.button("删除", key=f"del_com_{cmt.id}", type="secondary"):
+                    if delete_commitment(ctx.conn, commitment_id=cmt.id, lock=ctx.lock):
+                        st.toast("已删除该承诺（含历史记录）")
+                        st.rerun()
+                    else:
+                        st.toast("删除失败，请刷新后重试")
 
     # ── 底部全局摘要 (架构 §4.7 line 448) ──
     st.divider()
