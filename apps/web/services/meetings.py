@@ -11,6 +11,8 @@ from mb_storage.sqlite_repo import (
     MeetingRecord,
     ProjectRecord,
     copy_meeting_to_project as _copy_meeting_to_project,
+    delete_commitment as _delete_commitment,
+    delete_decision as _delete_decision,
     get_commitments_by_meeting,
     get_decisions_by_meeting,
     get_meeting,
@@ -136,3 +138,25 @@ def copy_meeting(
 
         copy_chunks_by_meeting(chroma, source_meeting_id, new_mid, target_project_id)
         return new_mid
+
+
+def delete_commitment(
+    conn: sqlite3.Connection,
+    *,
+    commitment_id: str,
+    lock: threading.RLock,
+) -> bool:
+    """删一条 commitment + 连带删 state_transitions 历史 (人工审核误抽)."""
+    with lock:
+        return _delete_commitment(conn, commitment_id)
+
+
+def delete_decision(
+    conn: sqlite3.Connection,
+    *,
+    decision_id: str,
+    lock: threading.RLock,
+) -> bool:
+    """删一条 decision (人工审核误抽)."""
+    with lock:
+        return _delete_decision(conn, decision_id)

@@ -9,6 +9,8 @@ import pytest
 
 from apps.web.services.meetings import (
     copy_meeting,
+    delete_commitment,
+    delete_decision,
     get_meeting_detail,
     list_projects,
     list_ready_meetings,
@@ -18,6 +20,8 @@ from mb_storage.chroma_repo import close_chroma_repo, count_chunks, open_chroma_
 from mb_storage.schema import close_database, open_database
 from mb_storage.sqlite_repo import (
     compare_and_set_meeting_status,
+    get_commitments_by_meeting,
+    get_decisions_by_meeting,
     get_utterances_by_meeting,
     insert_meeting,
 )
@@ -222,4 +226,77 @@ def test_copy_meeting_to_other_project(tmp_path, pipeline_output) -> None:
         assert count_chunks(chroma) == 0
     finally:
         close_chroma_repo(chroma)
+        close_database(conn)
+
+
+def test_delete_commitment_cascades_history(tmp_path, pipeline_output) -> None:
+    """删一条 commitment 连带删它的 state_transitions; 不影响其他 commitment."""
+    from mb_storage.sqlite_repo import (
+        append_state_transition,
+        get_transitions_for_commitment,
+    )
+    from mb_shared.ids import make_transition_id
+    from mb_core.schemas import StateTransition
+    from datetime import UTC, datetime
+
+    conn = open_database(tmp_path)
+    try:
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        mid = pipeline_output.raw.meeting_id
+        compare_and_set_meeting_status(conn, mid, expected="ingested", desired="ready")
+        comms = get_commitments_by_meeting(conn, mid)
+        assert len(comms) == 1
+        cid = comms[0].commitment.id
+
+        # 给它加一条 state_transition (LLM trigger 需 evidence_chunk_id, 用 pipeline 的 L2 chunk)
+        st = StateTransition(
+            commitment_id=cid,
+            from_state="PENDING",
+            to_state="DONE",
+            transition_time=datetime.now(UTC),
+            trigger="LLM",
+            confidence=0.9,
+            evidence_meeting_id=mid,
+            evidence_chunk_id=pipeline_output.l2_chunks[0].chunk_id,
+            reasoning="test",
+        )
+        append_state_transition(conn, st, transition_id=make_transition_id(cid, 1), new_state="DONE")
+        assert len(get_transitions_for_commitment(conn, cid)) == 1
+
+        # 删 commitment
+        deleted = delete_commitment(conn, commitment_id=cid, lock=threading.RLock())
+        assert deleted is True
+        # commitment 没了
+        assert get_commitments_by_meeting(conn, mid) == []
+        # state_transitions 也连带删了
+        assert get_transitions_for_commitment(conn, cid) == []
+        # decisions 不受影响
+        assert len(get_decisions_by_meeting(conn, mid)) == 1
+
+        # 幂等: 再删同一 id -> False
+        assert delete_commitment(conn, commitment_id=cid, lock=threading.RLock()) is False
+    finally:
+        close_database(conn)
+
+
+def test_delete_decision(tmp_path, pipeline_output) -> None:
+    """删一条 decision; 不影响 commitment."""
+    conn = open_database(tmp_path)
+    try:
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        mid = pipeline_output.raw.meeting_id
+        compare_and_set_meeting_status(conn, mid, expected="ingested", desired="ready")
+        decs = get_decisions_by_meeting(conn, mid)
+        assert len(decs) == 1
+        did = decs[0].id
+
+        deleted = delete_decision(conn, decision_id=did, lock=threading.RLock())
+        assert deleted is True
+        assert get_decisions_by_meeting(conn, mid) == []
+        # commitment 不受影响
+        assert len(get_commitments_by_meeting(conn, mid)) == 1
+
+        # 幂等
+        assert delete_decision(conn, decision_id=did, lock=threading.RLock()) is False
+    finally:
         close_database(conn)

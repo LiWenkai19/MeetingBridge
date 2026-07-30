@@ -699,6 +699,73 @@ def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
     _log.info("sqlite_repo.delete_meeting.done meeting_id=%s status=%s", meeting_id, record.status)
 
 
+# ─── Task 40: 单条事项删除 (人工审核误抽) ──────────────────────
+
+
+def delete_commitment(conn: sqlite3.Connection, commitment_id: str) -> bool:
+    """单事务删除一条 commitment + 连带删它的 state_transitions 历史。
+
+    供会议详情页人工审核: LLM 误抽的 commitment 直接删。
+    - 连带删 state_transitions (用户已确认连带删历史, 见 plan Task 40)
+    - 不存在该 commitment -> no-op 返回 False (幂等友好)
+    - 不删 Chroma has_commitment flag (检索优化项非正确性项, 见 §7.5 近似)
+
+    返回: 是否实际删到 (True=删了, False=不存在)。
+    """
+    try:
+        conn.execute("BEGIN")
+        conn.execute(
+            "DELETE FROM state_transitions WHERE commitment_id = ?",
+            (commitment_id,),
+        )
+        cur2 = conn.execute(
+            "DELETE FROM commitments WHERE id = ?", (commitment_id,)
+        )
+        conn.commit()
+        deleted = cur2.rowcount > 0
+    except Exception as exc:
+        conn.rollback()
+        _log.error(
+            "sqlite_repo.delete_commitment.rollback commitment_id=%s error=%s",
+            commitment_id, type(exc).__name__,
+        )
+        raise
+    _log.info(
+        "sqlite_repo.delete_commitment.done commitment_id=%s deleted=%s",
+        commitment_id, deleted,
+    )
+    return deleted
+
+
+def delete_decision(conn: sqlite3.Connection, decision_id: str) -> bool:
+    """单事务删除一条 decision。
+
+    decisions 表无子表引用 (state_transitions 不指向 decision; parent_decision_id
+    是 SET NULL, 删 parent 时不阻塞 child)。直接 DELETE。
+    - 不存在 -> no-op 返回 False (幂等友好)
+    - 连带: child decision 的 parent_decision_id 会因 ON DELETE SET NULL 变 NULL
+
+    返回: 是否实际删到。
+    """
+    try:
+        conn.execute("BEGIN")
+        cur = conn.execute("DELETE FROM decisions WHERE id = ?", (decision_id,))
+        conn.commit()
+        deleted = cur.rowcount > 0
+    except Exception as exc:
+        conn.rollback()
+        _log.error(
+            "sqlite_repo.delete_decision.rollback decision_id=%s error=%s",
+            decision_id, type(exc).__name__,
+        )
+        raise
+    _log.info(
+        "sqlite_repo.delete_decision.done decision_id=%s deleted=%s",
+        decision_id, deleted,
+    )
+    return deleted
+
+
 # ─── Task 24
 
 

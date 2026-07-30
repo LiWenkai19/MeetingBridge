@@ -4,6 +4,8 @@ from apps.web.services.ingest import run_ingest_pipeline
 from apps.web.services.lifecycle import ResourceContext, close_resources, init_resources
 from apps.web.services.meetings import (
     copy_meeting,
+    delete_commitment,
+    delete_decision,
     get_meeting_detail,
     list_all_commitments,
     list_projects,
@@ -22,6 +24,8 @@ __all__ = [
     "ask_question",
     "close_resources",
     "copy_meeting",
+    "delete_commitment",
+    "delete_decision",
     "get_meeting_detail",
     "init_resources",
     "list_all_commitments",
