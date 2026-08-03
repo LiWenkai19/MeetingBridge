@@ -10,15 +10,19 @@ from typing import TYPE_CHECKING
 from mb_storage.sqlite_repo import (
     MeetingRecord,
     ProjectRecord,
+    ProjectSummaryRecord,
+    TimelineEvent,
     copy_meeting_to_project as _copy_meeting_to_project,
     delete_commitment as _delete_commitment,
     delete_decision as _delete_decision,
     get_commitments_by_meeting,
     get_decisions_by_meeting,
     get_meeting,
+    get_project_summary as _get_project_summary,
     get_utterances_by_meeting,
     list_meetings as _list_meetings,
     list_open_commitments,
+    list_project_timeline as _list_project_timeline,
     list_projects as _list_projects,
 )
 
@@ -160,3 +164,26 @@ def delete_decision(
     """删一条 decision (人工审核误抽)."""
     with lock:
         return _delete_decision(conn, decision_id)
+
+
+def get_project_summary(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    lock: threading.RLock,
+) -> ProjectSummaryRecord | None:
+    """读项目概况 (summary + tldr + updated_at)。项目不存在返回 None。"""
+    with lock:
+        return _get_project_summary(conn, project_id)
+
+
+def list_project_timeline(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    lock: threading.RLock,
+    limit: int = 20,
+) -> list[TimelineEvent]:
+    """聚合项目关键事件 (会议/决策/状态变化), 按 time DESC, 供时间线视图。"""
+    with lock:
+        return _list_project_timeline(conn, project_id, limit=limit)

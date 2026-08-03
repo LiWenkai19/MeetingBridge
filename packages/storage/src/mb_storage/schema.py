@@ -135,7 +135,8 @@ _ADD_COL_RE = re.compile(
 MIN_SQLITE_VERSION: Final[tuple[int, int, int]] = (3, 35, 0)
 
 # ADR-009 时间语义 schema 版本号。每次 schema 变更递增 1，迁移自动补差。
-_SCHEMA_VERSION: Final[int] = 2
+# Task 42 (ADR-011): v3 加 projects 项目总结列。
+_SCHEMA_VERSION: Final[int] = 3
 
 
 # ─── version ║ upgrade <function> ──────────────────────────────
@@ -157,6 +158,11 @@ UPDATE meetings
     2: """\
 ALTER TABLE meetings ADD COLUMN meeting_summary TEXT;
 ALTER TABLE meetings ADD COLUMN tldr_json TEXT NOT NULL DEFAULT '[]';
+""",
+    3: """\
+ALTER TABLE projects ADD COLUMN summary TEXT;
+ALTER TABLE projects ADD COLUMN summary_tldr_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE projects ADD COLUMN summary_updated_at TEXT;
 """,
 }
 

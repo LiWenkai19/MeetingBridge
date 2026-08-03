@@ -795,6 +795,26 @@ class Pass4Result(MBBaseModel):
 
 
 # ─────────────────────────────────────────────────────────────────────
+# ProjectSummary - 项目级总结 (Task 42, ADR-011)
+# 跨会议聚合: 基于项目下所有 ready 会议的 Pass4 摘要 + decisions + commitments
+# 二次聚合, 不重读转写原文。导入新会议后自动更新 (对称 tracker)。
+# ─────────────────────────────────────────────────────────────────────
+class ProjectSummary(MBBaseModel):
+    """项目级概况, 供新人快速了解项目 (ADR-011)。
+
+    - `project_summary`: 项目在做什么 / 目标 / 参与方 / 关键决策脉络 (300-2500 字)。
+    - `project_tldr`: 3-5 条要点 (新人快速上手)。
+    - `key_decisions`: 跨会议关键决策摘要列表 (每条一句话)。
+    - `open_commitments`: 当前未完成承诺摘要 (让新人知道"还差什么")。
+    """
+
+    project_summary: str = Field(..., min_length=300, max_length=2500)
+    project_tldr: list[str] = Field(..., min_length=1, max_length=10)
+    key_decisions: list[str] = Field(..., min_length=0, max_length=50)
+    open_commitments: list[str] = Field(..., min_length=0, max_length=50)
+
+
+# ─────────────────────────────────────────────────────────────────────
 # PipelineMeta — 一次 pipeline 运行的元信息
 # ─────────────────────────────────────────────────────────────────────
 class PipelineMeta(MBBaseModel):

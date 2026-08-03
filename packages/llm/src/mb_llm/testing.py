@@ -79,7 +79,7 @@ class FakeCall(MBBaseModel):
     max_tokens: int
     pass_name: Literal[
         "pass1", "pass2", "pass4", "qa", "commitment_tracker",
-        "contradiction", "other",
+        "project_summary", "contradiction", "other",
     ]
     meeting_id: str | None = None
 

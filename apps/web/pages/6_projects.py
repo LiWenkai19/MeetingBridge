@@ -9,6 +9,9 @@ import streamlit as st
 from apps.web.services import (
     ResourceContext,
     copy_meeting,
+    get_project_summary,
+    list_all_commitments,
+    list_project_timeline,
     list_projects,
     list_ready_meetings,
 )
@@ -65,6 +68,42 @@ def _render_project_detail(ctx: ResourceContext, project_id: str) -> None:
         st.query_params.clear()
         st.rerun()
     st.title(f"项目: {project_id}")
+
+    # ── 项目概况 (LLM 聚合, 导入会议后自动更新) ──────────────────
+    ps = get_project_summary(ctx.conn, project_id=project_id, lock=ctx.lock)
+    with st.container(border=True):
+        st.subheader("📋 项目概况")
+        if ps and ps.summary:
+            st.caption(f"更新于: {ps.updated_at.strftime('%Y-%m-%d %H:%M') if ps.updated_at else '未知'}")
+            st.markdown(ps.summary)
+            if ps.tldr:
+                st.markdown("**要点:**")
+                for t in ps.tldr:
+                    st.markdown(f"- {t}")
+        else:
+            st.caption("暂未生成项目概况。导入新会议后会自动生成。")
+
+    # ── 仪表盘 ──────────────────────────────────────────────────
+    meetings = list_ready_meetings(ctx.conn, lock=ctx.lock, project_id=project_id)
+    commitments = list_all_commitments(ctx.conn, lock=ctx.lock, project_id=project_id)
+    pending = len(commitments.get("PENDING", []))
+    done = len(commitments.get("DONE", []))
+    unknown = len(commitments.get("UNKNOWN", []))
+    d1, d2, d3, d4 = st.columns(4)
+    d1.metric("会议数", len(meetings))
+    d2.metric("待办", pending)
+    d3.metric("已完成", done)
+    d4.metric("超期/未知", unknown)
+
+    # ── 进度时间线 ──────────────────────────────────────────────
+    events = list_project_timeline(ctx.conn, project_id=project_id, lock=ctx.lock)
+    if events:
+        st.subheader("📅 项目时间线")
+        for e in events:
+            time_str = e.event_time.strftime("%Y-%m-%d %H:%M") if e.event_time else "?"
+            icon = {"meeting": "📥", "decision": "⚖️", "transition": "🔄"}.get(e.event_type, "•")
+            desc = e.description if len(e.description) <= 80 else e.description[:80] + "…"
+            st.caption(f"{icon} {time_str} · {desc}")
 
     # ── 从其他项目导入 (展开区, 或 query_params show_import=1 自动展开) ──
     auto_open = st.query_params.get("show_import") == "1"

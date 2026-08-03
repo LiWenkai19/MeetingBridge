@@ -300,3 +300,145 @@ def test_delete_decision(tmp_path, pipeline_output) -> None:
         assert delete_decision(conn, decision_id=did, lock=threading.RLock()) is False
     finally:
         close_database(conn)
+
+
+def test_project_summary_roundtrip(tmp_path, pipeline_output) -> None:
+    """upsert_project_summary -> get_project_summary round-trip."""
+    from datetime import UTC, datetime
+    from mb_storage.sqlite_repo import (
+        get_project_summary as _get_ps,
+        upsert_project_summary as _upsert_ps,
+    )
+
+    conn = open_database(tmp_path)
+    try:
+        # 先建项目 + 一场会议
+        conn.execute("INSERT INTO projects (id, name) VALUES ('proj1', 'proj1')")
+        conn.commit()
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        compare_and_set_meeting_status(
+            conn, pipeline_output.raw.meeting_id, expected="ingested", desired="ready"
+        )
+
+        # 项目总结初始为空
+        ps = _get_ps(conn, "proj1")
+        assert ps is not None
+        assert ps.summary is None
+        assert ps.tldr == []
+
+        # 写入
+        now = datetime.now(UTC)
+        _upsert_ps(
+            conn, "proj1",
+            summary="项目概况测试内容" * 50,  # >300 字
+            tldr=["要点1", "要点2"],
+            updated_at=now,
+        )
+        # 读回
+        ps = _get_ps(conn, "proj1")
+        assert ps is not None
+        assert ps.summary is not None and len(ps.summary) >= 300
+        assert ps.tldr == ["要点1", "要点2"]
+        assert ps.updated_at is not None
+    finally:
+        close_database(conn)
+
+
+def test_service_get_project_summary(tmp_path, pipeline_output) -> None:
+    """service facade get_project_summary with lock."""
+    from datetime import UTC, datetime
+    from mb_storage.sqlite_repo import upsert_project_summary as _upsert_ps
+
+    conn = open_database(tmp_path)
+    try:
+        conn.execute("INSERT INTO projects (id, name) VALUES ('proj1', 'proj1')")
+        conn.commit()
+        _upsert_ps(conn, "proj1", summary="x" * 300, tldr=["a"], updated_at=datetime.now(UTC))
+        from apps.web.services.meetings import get_project_summary as svc_get
+
+        ps = svc_get(conn, project_id="proj1", lock=threading.RLock())
+        assert ps is not None
+        assert ps.summary == "x" * 300
+        assert ps.tldr == ["a"]
+
+        # 不存在的项目
+        assert svc_get(conn, project_id="no-such", lock=threading.RLock()) is None
+    finally:
+        close_database(conn)
+
+
+def test_list_project_timeline(tmp_path, pipeline_output) -> None:
+    """timeline 聚合会议/决策/状态变化事件, 按 time DESC."""
+    conn = open_database(tmp_path)
+    try:
+        conn.execute("INSERT INTO projects (id, name) VALUES ('proj1', 'proj1')")
+        conn.commit()
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        compare_and_set_meeting_status(
+            conn, pipeline_output.raw.meeting_id, expected="ingested", desired="ready"
+        )
+        from mb_storage.sqlite_repo import list_project_timeline as _timeline
+
+        events = _timeline(conn, "proj1", limit=20)
+        # 至少有: 1 会议导入 + 1 决策 (pipeline_output fixture 有 1 decision)
+        types = [e.event_type for e in events]
+        assert "meeting" in types
+        assert "decision" in types
+        # 按 time DESC
+        times = [e.event_time for e in events]
+        assert times == sorted(times, reverse=True)
+        # 决策事件有 meeting_id
+        dec_events = [e for e in events if e.event_type == "decision"]
+        assert all(e.meeting_id == pipeline_output.raw.meeting_id for e in dec_events)
+    finally:
+        close_database(conn)
+
+
+def test_run_project_summary_aggregates(tmp_path, pipeline_output) -> None:
+    """run_project_summary 读项目会议数据 -> LLM 聚合 (FakeLLM 注入 ProjectSummary)."""
+    import asyncio
+    from mb_core.passes.project_summary import run_project_summary
+    from mb_core.schemas import ProjectSummary
+    from mb_llm.testing import FakeLLM
+
+    conn = open_database(tmp_path)
+    try:
+        conn.execute("INSERT INTO projects (id, name) VALUES ('proj1', 'proj1')")
+        conn.commit()
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        compare_and_set_meeting_status(
+            conn, pipeline_output.raw.meeting_id, expected="ingested", desired="ready"
+        )
+        fake_summary = ProjectSummary(
+            project_summary="项目概况聚合结果" * 50,  # >300
+            project_tldr=["要点1", "要点2"],
+            key_decisions=["决策A"],
+            open_commitments=["待办B"],
+        )
+        fake = FakeLLM(structured_responses=[fake_summary])
+        result = asyncio.run(run_project_summary(conn, "proj1", fake))
+        assert result.project_summary == fake_summary.project_summary
+        assert result.project_tldr == ["要点1", "要点2"]
+        assert result.key_decisions == ["决策A"]
+    finally:
+        close_database(conn)
+
+
+def test_run_project_summary_empty_project_raises(tmp_path) -> None:
+    """空项目 (无 ready 会议) raise ValueError."""
+    import asyncio
+    from mb_core.passes.project_summary import run_project_summary
+    from mb_llm.testing import FakeLLM
+
+    conn = open_database(tmp_path)
+    try:
+        conn.execute("INSERT INTO projects (id, name) VALUES ('empty', 'empty')")
+        conn.commit()
+        fake = FakeLLM(structured_responses=[])
+        try:
+            asyncio.run(run_project_summary(conn, "empty", fake))
+            raise AssertionError("应抛 ValueError")
+        except ValueError:
+            pass  # expected
+    finally:
+        close_database(conn)

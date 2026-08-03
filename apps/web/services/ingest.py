@@ -13,6 +13,7 @@ from typing import Any
 import sqlite3
 
 from mb_core.ingest.base import IngestionRejectedError
+from mb_core.passes.project_summary import run_project_summary
 from mb_core.pipeline import PipelineOutput, run_pipeline
 from mb_llm.client import LLMClient
 from mb_retrieval.commitment_tracker import run_commitment_tracker
@@ -28,6 +29,7 @@ from mb_storage.saga import (
     persist_meeting,
 )
 from mb_storage.sqlite_repo import get_meeting as _get_meeting
+from mb_storage.sqlite_repo import upsert_project_summary as _upsert_project_summary
 
 from apps.web.services.models import IngestProgress
 
@@ -82,6 +84,7 @@ def run_ingest_pipeline(
     project_id: str | None = None,
     pipeline_runner: Callable[..., Awaitable[Any]] | None = None,
     tracker_runner: Callable[..., Awaitable[Any]] | None = None,
+    project_summary_runner: Callable[..., Awaitable[Any]] | None = None,
     result_container: list[tuple[PersistMeetingResult | None, PipelineOutput | None]] | None = None,
 ) -> None:
     """Run Pipeline, embed every L1/L2 chunk, and persist both stores.
@@ -254,6 +257,51 @@ def run_ingest_pipeline(
                     _log.warning(
                         "web_ingest.tracker_failed meeting_id=%s error=%s",
                         result.meeting_id,
+                        type(exc).__name__,
+                    )
+
+            # ─── Project summary (Task 42, ADR-011) ────────────────────
+            # 新会议持久化 + tracker 后, 聚合项目下所有会议摘要 -> 项目概况, 写回 projects。
+            # 只在 created 且有 project_id 时跑 (无项目或 already_ready 不跑)。
+            # 失败不阻断 ingest (persist 已成功), 仅 log.warning。对称 tracker 注入。
+            if result.disposition == "created" and normalized_project_id:
+                _emit(
+                    events,
+                    phase="project_summary",
+                    message="正在更新项目概况…",
+                    started_at=started_at,
+                )
+                psum = project_summary_runner or run_project_summary
+                llm_p: LLMClient | None = (
+                    LLMClient(settings) if project_summary_runner is None else None
+                )
+
+                async def _psum_and_close() -> None:
+                    try:
+                        summary = await psum(
+                            conn=conn,
+                            project_id=normalized_project_id,
+                            llm=llm_p,
+                        )
+                        from datetime import UTC, datetime
+
+                        _upsert_project_summary(
+                            conn,
+                            normalized_project_id,
+                            summary=summary.project_summary,
+                            tldr=summary.project_tldr,
+                            updated_at=datetime.now(UTC),
+                        )
+                    finally:
+                        if llm_p is not None:
+                            await llm_p.aclose()
+
+                try:
+                    asyncio.run(_psum_and_close())
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning(
+                        "web_ingest.project_summary_failed project_id=%s error=%s",
+                        normalized_project_id,
                         type(exc).__name__,
                     )
         message = "会议已持久化。" if result.disposition == "created" else "会议已存在，已复用。"

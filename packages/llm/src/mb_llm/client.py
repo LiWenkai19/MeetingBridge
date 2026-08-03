@@ -193,7 +193,7 @@ class LLMCallTrace(MBBaseModel):
     trace_id: str = Field(..., min_length=1, max_length=64)
     meeting_id: str | None = Field(default=None, max_length=64)
     pass_name: Literal[
-        "pass1", "pass2", "pass4", "qa", "commitment_tracker", "contradiction", "other"
+        "pass1", "pass2", "pass4", "qa", "commitment_tracker", "project_summary", "contradiction", "other"
     ] = Field(...)
     model: str = Field(..., min_length=1, max_length=200)
     mode: Literal["complete", "structured"] = Field(...)

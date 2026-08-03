@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-07-30 (Task 41 项目页 + 从其他项目导入 + 列表点击进详情; 6 pages; 112 tests, ruff+mypy 双绿)
+- **最后更新**: 2026-08-01 (Task 42 项目级总结 + 进度时间线/仪表盘; ADR-011; 117 tests, 6 pages, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -1068,11 +1068,12 @@ asyncio.run(main())
 | 39 | 会议复制+前置查重: `sqlite_repo.copy_meeting_to_project` (SQL REPLACE 换 ID 前缀, 单事务, 源需 ready, 直接 ready, 幂等) + `chroma_repo.copy_chunks_by_meeting` (向量值不变 upsert, 不调 SiliconFlow) + service `copy_meeting` facade + 3_meeting_detail 「复制到其他项目」按钮 + ingest 前置查重 (pipeline 前算 meeting_id 查库, 命中跳过省 3 分钟) | packages/storage/src/mb_storage/{sqlite_repo,chroma_repo}.py + apps/web/services/{meetings,__init__}.py + pages/3_meeting_detail.py + apps/web/services/ingest.py + tests/web/test_services_{meetings,ingest}.py + docs/adr/010 (Superseded) | 1 (暂免) |
 | 40 | 事项人工审核: `delete_commitment` (单事务删 commitment + 连带删 state_transitions 历史) + `delete_decision` (单条删) + service facade + 3_meeting_detail 决议/承诺 tab 加删除按钮 (LLM 误抽如"打开摄像头"用户直接删) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/3_meeting_detail.py + tests/web/test_services_meetings.py | 1 (暂免) |
 | 41 | 项目页 + 从其他项目导入 + 列表点击进详情: 新增 `6_projects.py` 页 (项目列表视图: 卡片grid+新建项目; 项目详情视图: 本项目会议列表+「从其他项目导入」selectbox 选源会议 copy_meeting 过来); 2_meeting_list 会议标题改按钮点击 switch_page 跳详情页 (st.query_params 传 meeting_id, 详情页已支持读); streamlit_app 注册第 6 页导航; test_page_imports 白名单加 pathlib | apps/web/pages/{6_projects,2_meeting_list}.py + streamlit_app.py + tests/web/test_page_imports.py | 1 (暂免) |
+| 42 | 项目级总结 + 进度视图: `run_project_summary` Pass (基于项目会议 Pass4 摘要+决策+承诺二次聚合 LLM, ProjectSummary schema); projects 表 v3 加 summary/tldr_json/updated_at 列; ingest created 后自动更新 (对称 tracker); 6_projects 项目详情视图加概况区 + 时间线 (会议/决策/状态变化 DESC) + 仪表盘 (会议数/待办/已完成/超期); copy 不自动触发 (保持纯同步) | packages/core/src/mb_core/{schemas,passes/project_summary}.py + packages/storage/src/mb_storage/{schema,sqlite_repo}.py + apps/web/services/{ingest,meetings,__init__}.py + pages/6_projects.py + packages/llm/src/mb_llm/{client,testing}.py + tests/web/test_services_meetings.py + docs/adr/011 | 1 (暂免) |
 | bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 | 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **41 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41) 全部完成 + 4 bugfix; 112 tests pass**。项目页 + 跨项目导入 + 列表点击进详情。**注: Task 31-41 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+**累计**: **42 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42) 全部完成 + 4 bugfix; 117 tests pass**。项目级总结 (滚动更新) + 进度时间线/仪表盘。**注: Task 31-42 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1390,3 +1391,20 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   (3) test_page_imports 白名单加 pathlib (page 用 Path 构造 switch_page 路径)。
   落地: apps/web/pages/{6_projects,2_meeting_list}.py + streamlit_app.py + tests/web/test_page_imports.py。
   **112 tests pass, ruff 0, mypy 0 (47 files)。6 pages。**
+- 2026-08-01 · **Task 42 项目级总结 + 进度视图** (ADR-011):
+  产品定位: 项目进行中任意人加入, 通过项目概况+进度跟踪快速上手。避开与腾讯会议单会议总结竞争。
+  (1) `run_project_summary` Pass: 读项目下 ready 会议的 Pass4 摘要+决策+承诺, LLM 聚合成
+      ProjectSummary (project_summary 300-2500 字 + tldr 3-5 条 + key_decisions + open_commitments)。
+      基于已有摘要二次聚合, 不重读原文 (省 token)。
+  (2) schema v3: projects 加 summary/summary_tldr_json/summary_updated_at 列 (ALTER 幂等)。
+  (3) ingest created 后自动更新项目概况 (对称 tracker, 失败不阻断; project_summary_runner 注入)。
+      copy 不自动触发 (保持纯同步)。
+  (4) 6_projects 项目详情视图: 概况区 (summary+tldr+更新时间) + 仪表盘 (会议数/待办/已完成/超期)
+      + 时间线 (会议导入/决策做出/承诺状态变化, time DESC)。
+  (5) LLMClient + FakeLLM pass_name Literal 加 'project_summary'。
+  修 2 bug: FakeLLM pass_name 缺 project_summary; timeline SQL cm.content 应为 c.content。
+  落地: schemas.py + passes/project_summary.py + schema.py (v3) + sqlite_repo.py +
+  services/{ingest,meetings,__init__}.py + pages/6_projects.py + llm/{client,testing}.py +
+  tests/web/test_services_meetings.py (新 5 用例) + docs/adr/011。
+  **117 tests pass (新 5), ruff 0, mypy 0 (48 files)。** 项目级总结闭环。
+| 011 | 项目级总结 (基于摘要二次聚合 + 滚动更新) | Accepted |

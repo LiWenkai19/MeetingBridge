@@ -1543,3 +1543,138 @@ def copy_meeting_to_project(
         old_mid, new_mid, target_project_id,
     )
     return new_mid
+
+
+# ─── Task 42: 项目级总结 + 进度时间线 (ADR-011) ──────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectSummaryRecord:
+    """projects 表的项目总结投影 (Task 42)。"""
+
+    project_id: str
+    summary: str | None
+    tldr: list[str]
+    updated_at: datetime | None
+
+
+def get_project_summary(
+    conn: sqlite3.Connection,
+    project_id: str,
+) -> ProjectSummaryRecord | None:
+    """读项目总结 (summary + tldr + updated_at)。项目不存在返回 None。"""
+    row = _execute_row(
+        conn,
+        "SELECT id, summary, summary_tldr_json, summary_updated_at "
+        "FROM projects WHERE id = ?",
+        (project_id,),
+    )
+    if row is None:
+        return None
+    tldr_json = row["summary_tldr_json"] or "[]"
+    try:
+        tldr: list[str] = list(json.loads(tldr_json))
+    except (json.JSONDecodeError, TypeError):
+        tldr = []
+    return ProjectSummaryRecord(
+        project_id=row["id"],
+        summary=row["summary"],
+        tldr=tldr,
+        updated_at=sql_to_dt(row["summary_updated_at"]) if row["summary_updated_at"] else None,
+    )
+
+
+def upsert_project_summary(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    summary: str,
+    tldr: list[str],
+    updated_at: datetime,
+) -> None:
+    """写/更新项目总结。单条 UPDATE, 不建事务 (caller 控制, 如 ingest service 已在 lock 内)。"""
+    conn.execute(
+        "UPDATE projects SET summary = ?, summary_tldr_json = ?, summary_updated_at = ? "
+        "WHERE id = ?",
+        (
+            summary,
+            json.dumps(tldr, ensure_ascii=False, separators=(",", ":")),
+            dt_to_sql(updated_at),
+            project_id,
+        ),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class TimelineEvent:
+    """项目时间线一条事件 (Task 42 进度视图)。"""
+
+    event_time: datetime
+    event_type: str  # "meeting" / "decision" / "transition"
+    description: str
+    meeting_id: str | None
+
+
+def list_project_timeline(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    limit: int = 20,
+) -> list[TimelineEvent]:
+    """聚合项目下所有关键事件 (会议导入 / 决策做出 / 承诺状态变化), 按 time DESC。
+
+    用三个独立查询 + Python 合并排序 (避免复杂 JOIN + UNION 全 NULL 安全问题)。
+    """
+    _validate_int("limit", limit, minimum=1, maximum=500)
+    events: list[TimelineEvent] = []
+
+    # 1. 会议导入 (meeting.created_at)
+    for m in _execute_rows(
+        conn,
+        "SELECT id, title, created_at FROM meetings "
+        "WHERE project_id = ? AND status = 'ready' ORDER BY created_at DESC LIMIT ?",
+        (project_id, limit),
+    ):
+        events.append(TimelineEvent(
+            event_time=sql_to_dt(m["created_at"]),
+            event_type="meeting",
+            description=m["title"] or "未命名会议",
+            meeting_id=m["id"],
+        ))
+
+    # 2. 决策做出 (decision.created_at, JOIN meetings 按项目过滤)
+    for d in _execute_rows(
+        conn,
+        "SELECT d.id, d.content, d.created_at, d.meeting_id "
+        "FROM decisions d JOIN meetings m ON m.id = d.meeting_id "
+        "WHERE m.project_id = ? ORDER BY d.created_at DESC LIMIT ?",
+        (project_id, limit),
+    ):
+        events.append(TimelineEvent(
+            event_time=sql_to_dt(d["created_at"]),
+            event_type="decision",
+            description=d["content"],
+            meeting_id=d["meeting_id"],
+        ))
+
+    # 3. 承诺状态变化 (state_transition.transition_time, JOIN commitments->meetings 按项目)
+    for t in _execute_rows(
+        conn,
+        "SELECT st.transition_time, st.from_state, st.to_state, st.commitment_id, "
+        "       c.meeting_id, c.content "
+        "FROM state_transitions st "
+        "JOIN commitments c ON c.id = st.commitment_id "
+        "JOIN meetings cm ON cm.id = c.meeting_id "
+        "WHERE cm.project_id = ? ORDER BY st.transition_time DESC LIMIT ?",
+        (project_id, limit),
+    ):
+        events.append(TimelineEvent(
+            event_time=sql_to_dt(t["transition_time"]),
+            event_type="transition",
+            description=f"{t['content']}: {t['from_state']} -> {t['to_state']}",
+            meeting_id=t["meeting_id"],
+        ))
+
+    # 合并 + 按 time DESC + 取 top limit
+    events.sort(key=lambda e: e.event_time, reverse=True)
+    return events[:limit]
