@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
-from apps.web.services import ResourceContext, ask_question
+from apps.web.services import ResourceContext, SourceRef, ask_question
 
 
 def main() -> None:
@@ -76,20 +76,21 @@ def main() -> None:
         {
             "question": question,
             "answer_md": answer.answer_md,
-            "sources": [s.model_dump() for s in answer.sources],
+            "sources": answer.sources,
         }
     )
 
 
-def _render_sources(sources: list) -> None:
+def _render_sources(sources: list[SourceRef]) -> None:
     with st.expander(f"📎 {len(sources)} 条引用来源"):
         for i, s in enumerate(sources):
-            with st.popover(f"[{i + 1}] {s['meeting_title'][:20]}… · {s.get('speaker', '')}"):
+            title = (s.meeting_title or "")[:20]
+            with st.popover(f"[{i + 1}] {title}… · {s.speaker}"):
                 st.caption(
-                    f"meeting_id: `{s['meeting_id']}` · "
-                    f"chunk_id: `{s['chunk_id']}`"
+                    f"meeting_id: `{s.meeting_id}` · "
+                    f"chunk_id: `{s.chunk_id}`"
                 )
-                st.markdown(f"> {s.get('snippet', '')}")
+                st.markdown(f"> {s.snippet}")
 
 
 if __name__ == "__main__":
