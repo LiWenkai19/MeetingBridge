@@ -6,161 +6,78 @@ from pathlib import Path
 
 import streamlit as st
 
-from apps.web.services import (
-    ResourceContext,
-    copy_meeting,
-    get_project_summary,
-    list_all_commitments,
-    list_project_timeline,
-    list_projects,
-    list_ready_meetings,
-)
 
 _DETAIL_PAGE = Path(__file__).resolve().parent / "3_meeting_detail.py"
 
 
-def _render_project_list(ctx: ResourceContext) -> None:
-    """项目列表视图: 新建项目 + 项目卡片 grid (进入 / 从其他项目导入)."""
-    st.title("项目")
-    st.caption("按项目组织会议; 可从其他项目导入已有会议 (复用分析结果, 不重跑 pipeline)。")
+def _escape(s: str) -> str:
+    """转义 SVG/HTML 特殊字符 (防注入 + tooltip 正确显示)."""
+    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
 
-    projects = list_projects(ctx.conn, lock=ctx.lock)
 
-    # ── 新建项目 ──
-    with st.expander("➕ 新建项目", expanded=False):
-        new_name = st.text_input("项目 ID", placeholder="如 proj-q3", key="new_project_id")
-        if st.button("创建", type="primary"):
-            pid = new_name.strip() if new_name else ""
-            if not pid:
-                st.error("项目 ID 不能为空")
-            else:
-                # 直接进项目详情视图 (新建空项目: 用 query_params 进, 即便没会议也显示)
-                st.query_params["project_id"] = pid
-                st.rerun()
+def _render_timeline_svg(events: list) -> None:
+    """渲染横向进度轴 SVG: 每标记 = 一场会议, 按 meeting_date 比例分布在箭头上。
 
-    if not projects:
-        st.info("还没有项目。点上方「新建项目」创建, 或先去导入页导入会议时选项目。")
+    hover 弹卡显示: 会议标题/日期/决策/承诺。零日期项目等距分布。
+    """
+    if not events:
         return
+    evs = sorted(events, key=lambda e: e.event_time)
+    times = [e.event_time for e in evs]
+    start_t, end_t = times[0], times[-1]
+    span = (end_t - start_t).total_seconds()
 
-    # ── 项目卡片 grid ──
-    cols = st.columns(min(len(projects), 4))
-    for i, proj in enumerate(projects):
-        col = cols[i % len(cols)]
-        with col:
-            with st.container(border=True):
-                st.markdown(f"**{proj.name}**")
-                st.metric("会议数", proj.meeting_count)
-                st.caption(f"`{proj.id}`")
-                c1, c2 = st.columns(2)
-                if c1.button("进入", key=f"enter_{proj.id}"):
-                    st.query_params["project_id"] = proj.id
-                    st.rerun()
-                if c2.button("导入", key=f"import_{proj.id}", type="secondary"):
-                    st.query_params["project_id"] = proj.id
-                    st.query_params["show_import"] = "1"
-                    st.rerun()
-
-
-def _render_project_detail(ctx: ResourceContext, project_id: str) -> None:
-    """项目详情视图: 该项目会议列表 + 从其他项目导入."""
-    # 顶栏: 返回项目列表 + 标题
-    if st.button("← 返回项目列表"):
-        st.query_params.clear()
-        st.rerun()
-    st.title(f"项目: {project_id}")
-
-    # ── 项目概况 (LLM 聚合, 导入会议后自动更新) ──────────────────
-    ps = get_project_summary(ctx.conn, project_id=project_id, lock=ctx.lock)
-    with st.container(border=True):
-        st.subheader("📋 项目概况")
-        if ps and ps.summary:
-            st.caption(f"更新于: {ps.updated_at.strftime('%Y-%m-%d %H:%M') if ps.updated_at else '未知'}")
-            st.markdown(ps.summary)
-            if ps.tldr:
-                st.markdown("**要点:**")
-                for t in ps.tldr:
-                    st.markdown(f"- {t}")
+    x_min, x_max = 40, 760
+    axis_y = 60
+    n = len(evs)
+    fills = ["#4a90d9", "#5cb85c", "#f0ad4e", "#d9534f", "#8e44ad", "#e67e22", "#2ecc71", "#3498db"]
+    marks: list[str] = []
+    for i, e in enumerate(evs):
+        if span == 0:
+            x = x_min + (i / (n - 1) * (x_max - x_min)) if n > 1 else (x_min + x_max) / 2
         else:
-            st.caption("暂未生成项目概况。导入新会议后会自动生成。")
+            ratio = (e.event_time - start_t).total_seconds() / span
+            x = x_min + ratio * (x_max - x_min)
+        date_str = e.meeting_date.strftime("%m-%d") if e.meeting_date else "日期未知"
+        title = e.title or "未命名"
+        tooltip_parts = [f"{title} ({date_str})"]
+        if e.meeting_summary:
+            s = e.meeting_summary[:120]
+            tooltip_parts.append(f"摘要: {s}")
+        if e.decisions:
+            tooltip_parts.append(f"决策 ({len(e.decisions)}): " + "; ".join(e.decisions[:3]))
+        if e.pending_commitments:
+            tooltip_parts.append("待办: " + "; ".join(e.pending_commitments[:3]))
+        if e.done_commitments:
+            tooltip_parts.append("已完成: " + "; ".join(e.done_commitments[:3]))
+        tooltip = _escape("\n".join(tooltip_parts))
+        color = fills[i % len(fills)]
+        marks.append(
+            f'<circle cx="{x:.0f}" cy="{axis_y:.0f}" r="10" fill="{color}" stroke="#fff" stroke-width="2">'
+            f'<title>{tooltip}</title></circle>'
+        )
+        marks.append(f'<text x="{x:.0f}" y="90" font-size="9" fill="#888" text-anchor="middle">{_escape(date_str)}</text>')
 
-    # ── 仪表盘 ──────────────────────────────────────────────────
-    meetings = list_ready_meetings(ctx.conn, lock=ctx.lock, project_id=project_id)
-    commitments = list_all_commitments(ctx.conn, lock=ctx.lock, project_id=project_id)
-    pending = len(commitments.get("PENDING", []))
-    done = len(commitments.get("DONE", []))
-    unknown = len(commitments.get("UNKNOWN", []))
-    d1, d2, d3, d4 = st.columns(4)
-    d1.metric("会议数", len(meetings))
-    d2.metric("待办", pending)
-    d3.metric("已完成", done)
-    d4.metric("超期/未知", unknown)
-
-    # ── 进度时间线 ──────────────────────────────────────────────
-    events = list_project_timeline(ctx.conn, project_id=project_id, lock=ctx.lock)
-    if events:
-        st.subheader("📅 项目时间线")
-        for e in events:
-            time_str = e.event_time.strftime("%Y-%m-%d %H:%M") if e.event_time else "?"
-            icon = {"meeting": "📥", "decision": "⚖️", "transition": "🔄"}.get(e.event_type, "•")
-            desc = e.description if len(e.description) <= 80 else e.description[:80] + "…"
-            st.caption(f"{icon} {time_str} · {desc}")
-
-    # ── 从其他项目导入 (展开区, 或 query_params show_import=1 自动展开) ──
-    auto_open = st.query_params.get("show_import") == "1"
-    with st.expander("从其他项目导入", expanded=auto_open):
-        # 列出所有 ready 会议, 排除当前项目
-        all_meetings = list_ready_meetings(ctx.conn, lock=ctx.lock)
-        others = [m for m in all_meetings if m.project_id != project_id]
-        if not others:
-            st.caption("其他项目暂无会议可导入。先在其他项目下导入会议。")
-        else:
-            options = [
-                f"{(m.title or '未命名')[:24]} · {m.project_id or '无'} · {m.meeting_date or '-'}"
-                for m in others
-            ]
-            idx = st.selectbox("选择源会议", range(len(others)), format_func=lambda i: options[i], key="import_src_idx")
-            if st.button("复制到本项目", type="primary"):
-                src = others[idx]
-                try:
-                    new_mid = copy_meeting(
-                        ctx.conn,
-                        ctx.chroma,
-                        source_meeting_id=src.id,
-                        target_project_id=project_id,
-                        lock=ctx.lock,
-                    )
-                    st.success(f"已导入: 新会议 ID `{new_mid}`")
-                    st.query_params.pop("show_import", None)
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"导入失败: {type(exc).__name__}: {exc}")
-
-    st.divider()
-
-    # ── 本项目会议列表 (点击进详情) ──
-    st.subheader("本项目会议")
-    meetings = list_ready_meetings(ctx.conn, lock=ctx.lock, project_id=project_id)
-    if not meetings:
-        st.info("本项目暂无会议。可点上方「从其他项目导入」, 或去导入页直接导入新会议选本项目。")
-    for meeting in meetings:
-        with st.container(border=True):
-            col1, col2, col3 = st.columns([4, 1, 1])
-            if col1.button(meeting.title or "未命名会议", key=f"proj_open_{meeting.id}", use_container_width=True):
-                st.session_state["pending_meeting_id"] = meeting.id
-                st.query_params["meeting_id"] = meeting.id
-                st.switch_page(str(_DETAIL_PAGE))
-            col2.markdown(f"`{meeting.id[:8]}…`")
-            col3.caption(f"日期: {meeting.meeting_date or '-'}")
-
-
-def main() -> None:
-    ctx: ResourceContext = st.session_state["resource_ctx"]
-    project_id = st.query_params.get("project_id")
-    if project_id:
-        _render_project_detail(ctx, project_id)
-    else:
-        _render_project_list(ctx)
-
-
-if __name__ == "__main__":
-    main()
+    start_label = start_t.strftime("%m-%d %H:%M") if start_t else "?"
+    end_label = end_t.strftime("%m-%d %H:%M") if end_t else "?"
+    marks_str = "\n".join(marks)
+    svg = f"""
+    <div style="overflow-x:auto;">
+    <svg viewBox="0 0 800 110" preserveAspectRatio="xMidYMid meet" style="width:100%;height:110px;font-family:sans-serif;">
+      <defs>
+        <linearGradient id="tlgrad" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" style="stop-color:#e0e0e0"/>
+          <stop offset="100%" style="stop-color:#4a90d9"/>
+        </linearGradient>
+        <marker id="tlarrow" markerWidth="10" markerHeight="10" refX="7" refY="5" orient="auto">
+          <polygon points="0 0, 10 5, 0 10" fill="#4a90d9"/>
+        </marker>
+      </defs>
+      <line x1="{x_min}" y1="{axis_y}" x2="{x_max}" y2="{axis_y}" stroke="url(#tlgrad)" stroke-width="3" marker-end="url(#tlarrow)"/>
+      <text x="{x_min}" y="105" font-size="9" fill="#888">{_escape(start_label)}</text>
+      <text x="{x_max}" y="105" font-size="9" fill="#888" text-anchor="end">{_escape(end_label)}</text>
+      {marks_str}
+    </svg>
+    </div>
+    """
+    st.markdown(svg, unsafe_allow_html=True)

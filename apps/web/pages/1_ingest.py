@@ -98,6 +98,9 @@ def main() -> None:
     else:
         normalized_project_id = choice
 
+    # ── 会议发生日期 (可选, 供时间线按日期比例分布) ────────────
+    meeting_date = st.date_input("会议发生日期 (可选)", value=None, key="ingest_meeting_date")
+
     disabled = not final_text
     if st.button("导入并持久化", disabled=disabled, type="primary"):
         events: queue.Queue[IngestProgress] = queue.Queue()
@@ -113,6 +116,7 @@ def main() -> None:
                 "lock": ctx.lock,
                 "events": events,
                 "project_id": normalized_project_id,
+                "meeting_date_override": meeting_date if meeting_date else None,
                 "result_container": result_container,
             },
             daemon=True,

@@ -632,7 +632,7 @@ class Pass1Result(MBBaseModel):
 
 
 MeetingDateSource: TypeAlias = Literal[
-    "source_started_at", "transcript_inferred", "unknown"
+    "source_started_at", "transcript_inferred", "user_input", "unknown"
 ]
 
 

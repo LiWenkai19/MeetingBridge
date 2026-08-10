@@ -132,9 +132,20 @@ def _resolve_temporal_context(
     pass1: Pass1Result,
     *,
     timezone_name: str,
+    meeting_date_override: date | None = None,
 ) -> MeetingTemporalContext:
-    """单点解析 canonical meeting date；导入/持久化时间不参与。"""
+    """单点解析 canonical meeting date; 导入/持久化时间不参与。
+
+    meeting_date_override (用户导入时手填) 优先级最高 (source='user_input').
+    """
     timezone = ZoneInfo(timezone_name)
+    if meeting_date_override is not None:
+        return MeetingTemporalContext(
+            meeting_date=meeting_date_override,
+            source="user_input",
+            timezone_name=timezone_name,
+            source_expression=None,
+        )
     if raw.meta.started_at is not None:
         return MeetingTemporalContext(
             meeting_date=raw.meta.started_at.astimezone(timezone).date(),
@@ -209,6 +220,7 @@ async def run_pipeline(
     model: str | None = None,
     meeting_timezone: str = "Asia/Shanghai",
     progress_callback: Any | None = None,
+    meeting_date_override: date | None = None,
 ) -> PipelineOutput:
     """架构 §3.1 数据流的顶层 Pipeline。
 
@@ -330,6 +342,7 @@ async def run_pipeline(
         raw,
         pass1_result,
         timezone_name=meeting_timezone,
+        meeting_date_override=meeting_date_override,
     )
 
     _log.info(

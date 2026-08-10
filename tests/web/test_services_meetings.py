@@ -368,7 +368,7 @@ def test_service_get_project_summary(tmp_path, pipeline_output) -> None:
 
 
 def test_list_project_timeline(tmp_path, pipeline_output) -> None:
-    """timeline 聚合会议/决策/状态变化事件, 按 time DESC."""
+    """timeline 返回会议级事件 (每 meeting + decisions/commitments 聚合)."""
     conn = open_database(tmp_path)
     try:
         conn.execute("INSERT INTO projects (id, name) VALUES ('proj1', 'proj1')")
@@ -380,16 +380,10 @@ def test_list_project_timeline(tmp_path, pipeline_output) -> None:
         from mb_storage.sqlite_repo import list_project_timeline as _timeline
 
         events = _timeline(conn, "proj1", limit=20)
-        # 至少有: 1 会议导入 + 1 决策 (pipeline_output fixture 有 1 decision)
-        types = [e.event_type for e in events]
-        assert "meeting" in types
-        assert "decision" in types
-        # 按 time DESC
-        times = [e.event_time for e in events]
-        assert times == sorted(times, reverse=True)
-        # 决策事件有 meeting_id
-        dec_events = [e for e in events if e.event_type == "decision"]
-        assert all(e.meeting_id == pipeline_output.raw.meeting_id for e in dec_events)
+        assert len(events) >= 1
+        assert events[0].meeting_id == pipeline_output.raw.meeting_id
+        assert len(events[0].decisions) >= 1
+        assert len(events[0].pending_commitments) >= 1
     finally:
         close_database(conn)
 

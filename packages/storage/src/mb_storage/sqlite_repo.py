@@ -112,7 +112,7 @@ import logging
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 import json
 from typing import Final, Literal, TypeAlias, cast
 
@@ -1607,12 +1607,20 @@ def upsert_project_summary(
 
 @dataclass(frozen=True, slots=True)
 class TimelineEvent:
-    """项目时间线一条事件 (Task 42 进度视图)。"""
+    """项目时间线一条事件 (Task 42/43 进度视图)。
 
-    event_time: datetime
-    event_type: str  # "meeting" / "decision" / "transition"
-    description: str
-    meeting_id: str | None
+    Task 43: 改会议级粒度 -- 每标记 = 一场会议 + 它的决策/承诺摘要。
+    meeting_date 用于按日期比例分布在箭头上。
+    """
+
+    event_time: datetime  # meeting_date (或 created_at fallback), 供比例定位
+    meeting_id: str
+    title: str | None
+    meeting_date: date | None
+    meeting_summary: str | None
+    decisions: list[str]  # 决策内容摘要列表 (每条一句话)
+    pending_commitments: list[str]  # PENDING 承诺列表
+    done_commitments: list[str]  # DONE 承诺列表
 
 
 def list_project_timeline(
@@ -1621,60 +1629,42 @@ def list_project_timeline(
     *,
     limit: int = 20,
 ) -> list[TimelineEvent]:
-    """聚合项目下所有关键事件 (会议导入 / 决策做出 / 承诺状态变化), 按 time DESC。
+    """按项目 ready 会议列表, 每会议聚合它的 decisions + commitments。
 
-    用三个独立查询 + Python 合并排序 (避免复杂 JOIN + UNION 全 NULL 安全问题)。
+    排序: meeting_date DESC (有日期的在前), NULL 日期排最后。
+    供 SVG 进度轴按 meeting_date 比例分布。
     """
-    _validate_int("limit", limit, minimum=1, maximum=500)
+    meetings = list_meetings(conn, project_id=project_id, statuses=("ready",), limit=limit)
     events: list[TimelineEvent] = []
-
-    # 1. 会议导入 (meeting.created_at)
-    for m in _execute_rows(
-        conn,
-        "SELECT id, title, created_at FROM meetings "
-        "WHERE project_id = ? AND status = 'ready' ORDER BY created_at DESC LIMIT ?",
-        (project_id, limit),
-    ):
+    for m in meetings:
+        decs = get_decisions_by_meeting(conn, m.id)
+        comms = get_commitments_by_meeting(conn, m.id)
+        # 决策摘要 (每条一行)
+        decision_lines = [d.statement for d in decs]
+        pending = [
+            f"{c.commitment.owner}: {c.commitment.action}"
+            for c in comms if c.current_state == "PENDING"
+        ]
+        done = [
+            f"{c.commitment.owner}: {c.commitment.action}"
+            for c in comms if c.current_state == "DONE"
+        ]
+        # event_time 优先用 meeting_date (project 级时间线), NULL 用 created_at fallback
+        event_time = (
+            datetime.combine(m.meeting_date, datetime.min.time()).replace(tzinfo=UTC)
+            if m.meeting_date
+            else m.created_at
+        )
         events.append(TimelineEvent(
-            event_time=sql_to_dt(m["created_at"]),
-            event_type="meeting",
-            description=m["title"] or "未命名会议",
-            meeting_id=m["id"],
+            event_time=event_time,
+            meeting_id=m.id,
+            title=m.title,
+            meeting_date=m.meeting_date,
+            meeting_summary=m.meeting_summary,
+            decisions=decision_lines,
+            pending_commitments=pending,
+            done_commitments=done,
         ))
-
-    # 2. 决策做出 (decision.created_at, JOIN meetings 按项目过滤)
-    for d in _execute_rows(
-        conn,
-        "SELECT d.id, d.content, d.created_at, d.meeting_id "
-        "FROM decisions d JOIN meetings m ON m.id = d.meeting_id "
-        "WHERE m.project_id = ? ORDER BY d.created_at DESC LIMIT ?",
-        (project_id, limit),
-    ):
-        events.append(TimelineEvent(
-            event_time=sql_to_dt(d["created_at"]),
-            event_type="decision",
-            description=d["content"],
-            meeting_id=d["meeting_id"],
-        ))
-
-    # 3. 承诺状态变化 (state_transition.transition_time, JOIN commitments->meetings 按项目)
-    for t in _execute_rows(
-        conn,
-        "SELECT st.transition_time, st.from_state, st.to_state, st.commitment_id, "
-        "       c.meeting_id, c.content "
-        "FROM state_transitions st "
-        "JOIN commitments c ON c.id = st.commitment_id "
-        "JOIN meetings cm ON cm.id = c.meeting_id "
-        "WHERE cm.project_id = ? ORDER BY st.transition_time DESC LIMIT ?",
-        (project_id, limit),
-    ):
-        events.append(TimelineEvent(
-            event_time=sql_to_dt(t["transition_time"]),
-            event_type="transition",
-            description=f"{t['content']}: {t['from_state']} -> {t['to_state']}",
-            meeting_id=t["meeting_id"],
-        ))
-
-    # 合并 + 按 time DESC + 取 top limit
-    events.sort(key=lambda e: e.event_time, reverse=True)
+    # 排序: meeting_date DESC (有日期优先), NULL 排后
+    events.sort(key=lambda e: (e.meeting_date is None, e.event_time), reverse=True)
     return events[:limit]

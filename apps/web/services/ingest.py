@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import sqlite3
+from datetime import date
 
 from mb_core.ingest.base import IngestionRejectedError
 from mb_core.passes.project_summary import run_project_summary
@@ -85,6 +86,7 @@ def run_ingest_pipeline(
     pipeline_runner: Callable[..., Awaitable[Any]] | None = None,
     tracker_runner: Callable[..., Awaitable[Any]] | None = None,
     project_summary_runner: Callable[..., Awaitable[Any]] | None = None,
+    meeting_date_override: date | None = None,
     result_container: list[tuple[PersistMeetingResult | None, PipelineOutput | None]] | None = None,
 ) -> None:
     """Run Pipeline, embed every L1/L2 chunk, and persist both stores.
@@ -176,6 +178,7 @@ def run_ingest_pipeline(
                         raw_text=normalized_text,
                         llm=llm,
                         progress_callback=_pipeline_progress,
+                        meeting_date_override=meeting_date_override,
                     )
                 finally:
                     if llm is not None:
