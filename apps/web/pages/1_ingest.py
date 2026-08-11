@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import queue
 import threading
+from datetime import date as _date
 
 import streamlit as st
 
@@ -98,8 +99,14 @@ def main() -> None:
     else:
         normalized_project_id = choice
 
-    # ── 会议发生日期 (可选, 供时间线按日期比例分布) ────────────
-    meeting_date = st.date_input("会议发生日期 (可选)", value=None, key="ingest_meeting_date")
+    # ── 会议发生日期 (必填, 只能选当天及之前; 未来日期不可选) ───
+    _today = _date.today()
+    meeting_date = st.date_input(
+        "会议发生日期 *",
+        max_value=_today,
+        key="ingest_meeting_date",
+        help="只能选择当天或之前的日期",
+    )
 
     disabled = not final_text
     if st.button("导入并持久化", disabled=disabled, type="primary"):
