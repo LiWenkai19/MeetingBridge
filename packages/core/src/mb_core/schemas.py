@@ -917,6 +917,19 @@ class SourceRef(MBBaseModel):
     speaker: str = Field(..., min_length=1, max_length=200)
     snippet: str = Field(..., min_length=1, max_length=200)
 
+    @field_validator("snippet", mode="before")
+    @classmethod
+    def _truncate_snippet(cls, v: object) -> object:
+        """截断超长摘录到 200 字而非拒绝重试。
+
+        LLM 常把整段原文 (如 markdown 表格) 塞进 snippet, 触发 `max_length=200`
+        校验失败并白跑 3 轮反哺。snippet 仅是 hover 卡片的展示摘录, 截断无损
+        语义 (与 docstring「前 200 字」意图一致), 故静默截断。
+        """
+        if isinstance(v, str) and len(v) > 200:
+            return v[:200]
+        return v
+
 
 class AnswerDraft(MBBaseModel):
     """Answer 的 LLM output 版 (无 degraded default,strict 兼容)。
