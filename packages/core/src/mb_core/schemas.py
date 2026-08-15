@@ -660,6 +660,11 @@ class MeetingTemporalContext(MBBaseModel):
                 raise ValueError(
                     "source_started_at 要求 meeting_date 有值且 source_expression 为 null"
                 )
+        elif self.source == "user_input":
+            if self.meeting_date is None or self.source_expression is not None:
+                raise ValueError(
+                    "user_input 要求 meeting_date 有值且 source_expression 为 null"
+                )
         elif self.meeting_date is None or self.source_expression is None:
             raise ValueError(
                 "transcript_inferred 要求 meeting_date/source_expression 均有值"
