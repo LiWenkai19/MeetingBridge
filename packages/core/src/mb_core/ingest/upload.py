@@ -465,10 +465,105 @@ def _parse_json_started_at(text: str) -> datetime | None:
     return dt.astimezone(UTC)
 
 
+def _parse_tencent_transcript(payload: dict, meeting_id: str) -> list[Utterance]:
+    """腾讯会议 AI 导出的结构化转写 → utterances (只取 `transcript`, 忽略其余)。
+
+    契约 (腾讯会议"转写记录"导出 JSON):
+    ```json
+    {
+      "meetingInfo": {...},
+      "transcript": [
+        {"timestamp": "19:55:05", "speaker": "林晓涵", "content": "..."},
+        {"type": "note", "content": "以下为完整Pitch转写"}
+      ],
+      "minutes": {...}, "resolutions": [...], "todos": [...]
+    }
+    ```
+
+    字段映射:
+    - `content` → text (required; 缺失/空跳过)
+    - `speaker` → display_name (缺省 "unknown")
+    - `timestamp` ("HH:MM:SS") → start_ms, 相对第一条带时间戳的 utterance 归零;
+      `end_ms` 恒 None (无该字段)
+    - `type=="note"` 的说明性条目跳过 (无说话人, 非真实发言)
+    - minutes/resolutions/todos 在此忽略, 由 pipeline 重新用 LLM 分析
+
+    降级与 parse_json 一致: 不抛异常, 解析失败/全空返 []。
+    """
+    raw_items = payload.get("transcript")
+    if not isinstance(raw_items, list):
+        _log.warning(
+            "Tencent transcript: 'transcript' is not a list (got %s)",
+            type(raw_items).__name__,
+        )
+        return []
+
+    # 先收集 (speaker, text, abs_ms) 三元组, 过滤 note / 空 content
+    triples: list[tuple[str, str, int | None]] = []
+    for item_idx, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            _log.warning(
+                "Tencent transcript[%d] skipped: expected dict, got %s",
+                item_idx, type(item).__name__,
+            )
+            continue
+        if item.get("type") == "note":
+            continue
+        text_val = item.get("content")
+        if not isinstance(text_val, str) or not text_val.strip():
+            _log.warning(
+                "Tencent transcript[%d] skipped: missing/empty 'content'", item_idx
+            )
+            continue
+        speaker_val = item.get("speaker")
+        if not isinstance(speaker_val, str) or not speaker_val.strip():
+            speaker_val = "unknown"
+        else:
+            speaker_val = speaker_val.strip()
+        ts = item.get("timestamp")
+        abs_ms = _parse_txt_timestamp(ts) if isinstance(ts, str) else None
+        triples.append((speaker_val, text_val.strip(), abs_ms))
+
+    if not triples:
+        return []
+
+    # 以第一条带时间戳的值为基准归零 (start_ms 语义 = 相对会议开始, schema 要求 >= 0)
+    base_ms = next((ms for _, _, ms in triples if ms is not None), None)
+
+    utterances: list[Utterance] = []
+    seq_counter = 1
+    for speaker, text, abs_ms in triples:
+        start_ms = None
+        if abs_ms is not None and base_ms is not None:
+            delta = abs_ms - base_ms
+            start_ms = delta if delta >= 0 else None  # 乱序时间戳降级为无时间戳
+        try:
+            utt = Utterance(
+                utterance_id=make_utterance_id(meeting_id, seq_counter),
+                speaker=SpeakerInfo(
+                    display_name=speaker,
+                    confidence=1.0 if speaker != "unknown" else 0.0,
+                ),
+                start_ms=start_ms,
+                end_ms=None,
+                text=text,
+            )
+        except ValueError as exc:
+            _log.warning(
+                "Tencent transcript utterance[%d] skipped: schema validation failed: %s",
+                seq_counter, exc,
+            )
+            continue
+        utterances.append(utt)
+        seq_counter += 1
+
+    return utterances
+
+
 def parse_json(text: str, meeting_id: str) -> list[Utterance]:
     """JSON 转写解析: 契约见下, 出错静默降级返空列表。
 
-    **契约** (支持两种顶层结构):
+    **契约** (支持三种顶层结构):
     ```json
     // 形式 A: 顶层对象含 utterances 数组
     {
@@ -481,6 +576,13 @@ def parse_json(text: str, meeting_id: str) -> list[Utterance]:
     [
       {"speaker": "Alice", "text": "hi"}
     ]
+    // 形式 C: 腾讯会议导出 (顶层 transcript 数组, 见 _parse_tencent_transcript)
+    {
+      "transcript": [
+        {"timestamp": "19:55:05", "speaker": "Alice", "content": "hi"}
+      ],
+      "minutes": {...}
+    }
     ```
 
     **每条 utterance 字段**:
@@ -517,8 +619,11 @@ def parse_json(text: str, meeting_id: str) -> list[Utterance]:
         _log.warning("JSON parse failed: %s", exc)
         return []
 
-    # 顶层结构归一化: 形式 A / 形式 B 统一为 list[dict]
+    # 顶层结构归一化: 形式 A (utterances) / 腾讯会议 (transcript) / 形式 B (顶层数组)
     if isinstance(payload, dict):
+        # 腾讯会议 AI 导出的结构化转写: 顶层带 transcript 数组 (minutes/todos 忽略)
+        if "transcript" in payload and "utterances" not in payload:
+            return _parse_tencent_transcript(payload, meeting_id)
         raw_utterances = payload.get("utterances")
         if not isinstance(raw_utterances, list):
             _log.warning(
@@ -628,6 +733,9 @@ def _count_char_categories(text: str) -> tuple[int, int, int, int]:
     - **non_text**: 控制字符 (非打印) + 私有区 (E000-F8FF) 等
     - **total_countable**: cjk + latin + digits + 常见标点 + whitespace (可计入语言判断的字符)
 
+    emoji/符号 (0x1F000-0x1FAFF 等) 既不算 non_text 也不计 countable — 是合法文本
+    内容, 不应触发非文本护栏, 也不参与语言判定。
+
     whitespace 和数字不算 non_text 但也不参与 zh/en 判断。
     """
     cjk = 0
@@ -656,6 +764,15 @@ def _count_char_categories(text: str) -> tuple[int, int, int, int]:
         # 常见标点 (英文/中文) — countable 但不参与语言判定
         if ch in ",.?!;:'\"()[]{}-_/\\|@#$%^&*+=<>~`" or 0x2000 <= code <= 0x206F:
             countable += 1
+            continue
+        # 表情/符号 (emoji, dingbats, 变体选择符等) — 非语言字符, 但也不是乱码,
+        # 直接忽略 (既不进 non_text 也不进 countable), 避免 emoji 密集转写被误拒
+        if (
+            0x2600 <= code <= 0x27BF  # 杂项符号 + Dingbats
+            or 0x2B00 <= code <= 0x2BFF  # 杂项符号与箭头
+            or 0x1F000 <= code <= 0x1FAFF  # Emoticons / 补充符号与图形
+            or 0xFE00 <= code <= 0xFE0F  # 变体选择符 (emoji 修饰)
+        ):
             continue
         # 控制字符 (非打印, 除 whitespace) → non_text
         # 也把私有区 / 特殊符号 (surrogates 等) 计入 non_text

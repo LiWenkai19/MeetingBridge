@@ -76,6 +76,31 @@ def test_citation_enforcer_accepts_valid_sources() -> None:
     assert len(validated) == 1
 
 
+def test_source_ref_truncates_overlong_snippet() -> None:
+    """超长 snippet (如整段 markdown 表格) 截断到 200 字而非校验失败。
+
+    回归: LLM 曾把整段表格塞进 snippet 触发 max_length=200 校验失败,
+    白跑 3 轮反哺后抛 ValueError。schema 层应静默截断。
+    """
+    long_snippet = "| 负责人 | 任务 | 截止时间 |" * 40  # 远超 200 字
+    ref = SourceRef(
+        chunk_id="aaaaaaaaaaaaaaaa#00001",
+        meeting_id="aaaaaaaaaaaaaaaa",
+        meeting_title="测试会议",
+        speaker="Alice",
+        snippet=long_snippet,
+    )
+    assert len(ref.snippet) == 200
+
+    draft = AnswerDraft(
+        answer_md="回答。",
+        sources=[ref],
+        confidence=0.9,
+        degraded=False,
+    )
+    assert len(draft.sources[0].snippet) == 200
+
+
 def test_citation_enforcer_rejects_hallucinated_chunk_id() -> None:
     from mb_core.schemas import RetrievedChunk
     from datetime import date

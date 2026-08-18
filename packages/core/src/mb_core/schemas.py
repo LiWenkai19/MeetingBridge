@@ -660,6 +660,11 @@ class MeetingTemporalContext(MBBaseModel):
                 raise ValueError(
                     "source_started_at 要求 meeting_date 有值且 source_expression 为 null"
                 )
+        elif self.source == "user_input":
+            if self.meeting_date is None or self.source_expression is not None:
+                raise ValueError(
+                    "user_input 要求 meeting_date 有值且 source_expression 为 null"
+                )
         elif self.meeting_date is None or self.source_expression is None:
             raise ValueError(
                 "transcript_inferred 要求 meeting_date/source_expression 均有值"
@@ -911,6 +916,19 @@ class SourceRef(MBBaseModel):
     timestamp_sec: int | None = Field(default=None, ge=0)
     speaker: str = Field(..., min_length=1, max_length=200)
     snippet: str = Field(..., min_length=1, max_length=200)
+
+    @field_validator("snippet", mode="before")
+    @classmethod
+    def _truncate_snippet(cls, v: object) -> object:
+        """截断超长摘录到 200 字而非拒绝重试。
+
+        LLM 常把整段原文 (如 markdown 表格) 塞进 snippet, 触发 `max_length=200`
+        校验失败并白跑 3 轮反哺。snippet 仅是 hover 卡片的展示摘录, 截断无损
+        语义 (与 docstring「前 200 字」意图一致), 故静默截断。
+        """
+        if isinstance(v, str) and len(v) > 200:
+            return v[:200]
+        return v
 
 
 class AnswerDraft(MBBaseModel):
