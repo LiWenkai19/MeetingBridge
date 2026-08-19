@@ -98,6 +98,13 @@ _PASS1_CONFIDENCE_THRESHOLD = 0.6
 # raw 长度上限 (与 pass1/pass4 一致, 阶段二加分段并行)
 _PIPELINE_RAW_CHAR_LIMIT = 40_000
 
+# Pass1 失败时的占位标题 (raw.meta.title 为 None 时回填); 会议列表曾因此显示
+# "untitled meeting"。落库前由 _resolve_meeting_title 用 Pass4 tldr 兜底替换。
+_UNTITLED_TITLE = "(untitled meeting)"
+
+# 会议名称兜底时, 从首条 utterance 截断的最大字符数 (保证"简要")。
+_TITLE_UTTERANCE_FALLBACK_LIMIT = 50
+
 _EXPLICIT_DATE_PATTERNS = (
     re.compile(r"(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})"),
     re.compile(r"(?P<year>\d{4})/(?P<month>\d{1,2})/(?P<day>\d{1,2})"),
@@ -363,7 +370,17 @@ async def run_pipeline(
     # ─── Step 5: Pass4 全局摘要 ─────────────────────────────────
     if progress_callback is not None:
         progress_callback("pass4", "正在生成全局摘要…")
-    pass4_result = await _run_pass4_safe(raw, llm, model=model)
+    pass4_result, pass4_succeeded = await _run_pass4_safe(raw, llm, model=model)
+
+    # ─── 会议名称兜底: Pass1 失败时用 Pass4 tldr 回填标题 (见 _resolve_meeting_title) ──
+    resolved_title = _resolve_meeting_title(
+        pass1_result,
+        pass4_result,
+        raw,
+        pass4_succeeded=pass4_succeeded,
+    )
+    if resolved_title != pass1_result.title:
+        pass1_result = pass1_result.model_copy(update={"title": resolved_title})
 
     # ─── Step 6: Pass1 已在分段前组装（失败时使用占位结果） ────────
 
@@ -538,30 +555,73 @@ async def _run_pass4_safe(
     llm: Any,
     *,
     model: str | None,
-) -> Pass4Result:
-    """Pass4 调用, 失败时返回占位 Pass4Result (schema-valid, meeting_summary >= 300 char)。
+) -> tuple[Pass4Result, bool]:
+    """Pass4 调用, 失败时返回占位 Pass4Result + succeeded=False。
 
     Pass4 是全局摘要, 单点失败不应 crash 整个 pipeline; log.warning 后走占位。
+    返回 `(result, succeeded)` 便于上层区分真实摘要与占位 (如会议名称兜底)。
 
     **critical fix (Task 18 double-agent review)**: placeholder meeting_summary 必须 >= 300 char
     (Pass4Result.meeting_summary schema `min_length=300`), 否则兜底自己抛 ValidationError,
     Pipeline crash。见 `_PASS4_PLACEHOLDER_SUMMARY` 常量 (~400+ char)。
     """
     try:
-        return await run_pass4(raw, llm, model=model)
+        return await run_pass4(raw, llm, model=model), True
     except Exception as exc:  # noqa: BLE001
         _log.warning(
             "pipeline.pass4_failed meeting_id=%s %s: %s; using placeholder",
             raw.meeting_id, type(exc).__name__, exc,
         )
-        return Pass4Result(
-            meeting_summary=_PASS4_PLACEHOLDER_SUMMARY,
-            tldr=[
-                "Pass4 LLM 调用失败, 已 fallback 占位 Pass4Result (schema-valid).",
-                "详见 structlog JSONL 定位失败根因 (API key / 网络 / rate limit / provider 500).",
-                "修复后重新运行 Pipeline 即可获得真实摘要 (幂等, meeting_id 不变).",
-            ],
+        return (
+            Pass4Result(
+                meeting_summary=_PASS4_PLACEHOLDER_SUMMARY,
+                tldr=[
+                    "Pass4 LLM 调用失败, 已 fallback 占位 Pass4Result (schema-valid).",
+                    "详见 structlog JSONL 定位失败根因 (API key / 网络 / rate limit / provider 500).",
+                    "修复后重新运行 Pipeline 即可获得真实摘要 (幂等, meeting_id 不变).",
+                ],
+            ),
+            False,
         )
+
+
+def _truncate_title(text: str, limit: int = _TITLE_UTTERANCE_FALLBACK_LIMIT) -> str:
+    """把 utterance 文本截断成简短会议名称 (超限加省略号)。"""
+    text = text.strip()
+    if not text:
+        return "未命名会议"
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _resolve_meeting_title(
+    pass1: Pass1Result,
+    pass4: Pass4Result,
+    raw: RawTranscript,
+    *,
+    pass4_succeeded: bool,
+) -> str:
+    """会议名称兜底解析 (保证永不落库 "(untitled meeting)")。
+
+    优先级:
+    1. Pass1 归纳的标题 (含 placeholder 里回填的 raw.meta.title) —— 非空且非占位串即用;
+    2. Pass4 首条 TL;DR (20-80 字简要要点) —— Pass1 失败但 Pass4 成功时;
+    3. 首条 utterance 截断 —— 两者都失败时;
+    4. "未命名会议" —— 空转写兜底。
+
+    只在 run_pipeline 组装 MeetingExtraction 前调用一次, 用于回填 pass1_result.title;
+    temporal_context 已在此之前用 pass1.meeting_date 解析完成, 不受影响
+    (占位 pass1 的 meeting_date 恒为 None)。
+    """
+    title = (pass1.title or "").strip()
+    if title and title != _UNTITLED_TITLE:
+        return title
+    if pass4_succeeded and pass4.tldr:
+        first = pass4.tldr[0].strip()
+        if first:
+            return first
+    if raw.utterances:
+        return _truncate_title(raw.utterances[0].text)
+    return "未命名会议"
 
 
 def _build_placeholder_pass1(raw: RawTranscript) -> Pass1Result:
@@ -570,7 +630,7 @@ def _build_placeholder_pass1(raw: RawTranscript) -> Pass1Result:
     """
     return Pass1Result(
         meeting_id=raw.meeting_id,
-        title=raw.meta.title or "(untitled meeting)",
+        title=raw.meta.title or _UNTITLED_TITLE,
         meeting_date=None,
         meeting_date_expression=None,
         participants=[],

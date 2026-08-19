@@ -9,6 +9,7 @@ import streamlit as st
 from apps.web.services import (
     ResourceContext,
     copy_meeting,
+    create_project,
     get_project_summary,
     list_all_commitments,
     list_project_timeline,
@@ -97,12 +98,16 @@ def _render_project_list(ctx: ResourceContext) -> None:
 
     # ── 新建项目 ──
     with st.expander("➕ 新建项目", expanded=False):
-        new_name = st.text_input("项目 ID", placeholder="如 proj-q3", key="new_project_id")
+        new_name = st.text_input("项目名称", placeholder="如 proj-q3", key="new_project_id")
         if st.button("创建", type="primary"):
             pid = new_name.strip() if new_name else ""
             if not pid:
-                st.error("项目 ID 不能为空")
+                st.error("项目名称不能为空")
             else:
+                # 真正写入 projects 表 (此前只改 query_params, 项目是"幽灵"——
+                # list_projects 查不到, 详情页永远是空). create_project 幂等, 重复建同名 no-op.
+                create_project(ctx.conn, project_id=pid, lock=ctx.lock)
+                st.toast(f"已创建项目 `{pid}`")
                 st.query_params["project_id"] = pid
                 st.rerun()
 

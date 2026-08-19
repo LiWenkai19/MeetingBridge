@@ -9,6 +9,7 @@ import pytest
 
 from apps.web.services.meetings import (
     copy_meeting,
+    create_project,
     delete_commitment,
     delete_decision,
     get_meeting_detail,
@@ -92,6 +93,42 @@ def test_list_projects_empty(tmp_path) -> None:
     conn = open_database(tmp_path)
     try:
         assert list_projects(conn, lock=threading.RLock()) == []
+    finally:
+        close_database(conn)
+
+
+def test_create_project_appears_in_list(tmp_path) -> None:
+    """回归: 项目页「新建项目」此前只改 query_params 不写库, 项目是幽灵.
+
+    create_project 应让项目立即出现在 list_projects (0 ready 会议也返回).
+    """
+    conn = open_database(tmp_path)
+    try:
+        lock = threading.RLock()
+        create_project(conn, project_id="proj-new", lock=lock)
+        projects = list_projects(conn, lock=lock)
+        assert [p.id for p in projects] == ["proj-new"]
+        assert projects[0].name == "proj-new"  # name 缺省 = id
+        assert projects[0].meeting_count == 0
+    finally:
+        close_database(conn)
+
+
+def test_create_project_idempotent_and_name_override(tmp_path) -> None:
+    """重复建同名项目 no-op (不覆盖 name); 显式 name 生效; 空 id 抛 ValueError."""
+    conn = open_database(tmp_path)
+    try:
+        lock = threading.RLock()
+        create_project(conn, project_id="proj-x", name="项目X", lock=lock)
+        # 二次创建同名 -> no-op, 不覆盖 name
+        create_project(conn, project_id="proj-x", lock=lock)
+        projects = list_projects(conn, lock=lock)
+        assert len(projects) == 1
+        assert projects[0].name == "项目X"
+
+        # 空 / 全空白 id 拒绝
+        with pytest.raises(ValueError):
+            create_project(conn, project_id="   ", lock=lock)
     finally:
         close_database(conn)
 

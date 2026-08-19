@@ -13,6 +13,7 @@ from mb_storage.sqlite_repo import (
     ProjectSummaryRecord,
     TimelineEvent,
     copy_meeting_to_project as _copy_meeting_to_project,
+    create_project as _create_project,
     delete_commitment as _delete_commitment,
     delete_decision as _delete_decision,
     get_commitments_by_meeting,
@@ -121,6 +122,18 @@ def list_projects(
     """列所有项目 + 各项目 ready 会议数 (创建时间倒序), 供项目概览区展示."""
     with lock:
         return _list_projects(conn)
+
+
+def create_project(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    name: str | None = None,
+    lock: threading.RLock,
+) -> None:
+    """新建项目 (name 缺省 = id)。已存在则幂等 no-op, 不覆盖已有 name。"""
+    with lock:
+        _create_project(conn, project_id, name)
 
 
 def copy_meeting(

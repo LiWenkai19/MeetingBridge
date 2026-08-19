@@ -182,6 +182,7 @@ __all__ = [
     "MeetingRecord",
     "UtteranceSearchHit",
     "compare_and_set_meeting_status",
+    "create_project",
     "get_commitments_by_meeting",
     "get_decision_ancestors",
     "get_decisions_by_meeting",
@@ -629,11 +630,8 @@ def insert_meeting(
     _log.info("sqlite_repo.insert_meeting.done meeting_id=%s", meeting_id)
 
 
-def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
-    """事务式级联删除一场会议的所有 SQLite 数据。
-
-    仅允许删除 `ingested` 或 `failed` 状态的会议；`ready` 会议拒绝删除 (raise ValueError)。
-    不存在该 meeting_id 时静默 no-op (幂等)。
+def _delete_meeting_rows(conn: sqlite3.Connection, meeting_id: str) -> None:
+    """事务式级联删除 meeting_id 的所有 SQLite 行 (不校验 status)。
 
     删除顺序 (FK 依赖逆序):
         1. state_transitions  (引用 commitments + meetings)
@@ -644,18 +642,6 @@ def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
         6. participants       (引用 meetings)
         7. meetings
     """
-    record = get_meeting(conn, meeting_id)
-    if record is None:
-        return  # 幂等
-    if record.status == "ready":
-        raise ValueError(
-            f"delete_meeting 拒绝删除 status=ready 的会议, meeting_id={meeting_id!r}"
-        )
-    if record.status not in ("ingested", "failed"):
-        raise ValueError(
-            f"delete_meeting 仅接受 ingested/failed, "
-            f"收到 status={record.status!r}, meeting_id={meeting_id!r}"
-        )
     try:
         conn.execute("BEGIN")
         conn.execute(
@@ -691,12 +677,55 @@ def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
     except Exception as exc:
         conn.rollback()
         _log.error(
-            "sqlite_repo.delete_meeting.rollback meeting_id=%s error=%s",
+            "sqlite_repo._delete_meeting_rows.rollback meeting_id=%s error=%s",
             meeting_id, type(exc).__name__,
         )
         raise
 
-    _log.info("sqlite_repo.delete_meeting.done meeting_id=%s status=%s", meeting_id, record.status)
+
+def delete_meeting(conn: sqlite3.Connection, meeting_id: str) -> None:
+    """事务式级联删除一场会议的所有 SQLite 数据 (恢复路径专用)。
+
+    仅允许删除 `ingested` 或 `failed` 状态的会议；`ready` 会议拒绝删除 (raise ValueError)。
+    不存在该 meeting_id 时静默 no-op (幂等)。
+
+    显式删除 `ready` 会议请走 `delete_meeting_any` (用户主动「删除会议」, 由 service 层
+    先清 Chroma 再调本函数)。
+    """
+    record = get_meeting(conn, meeting_id)
+    if record is None:
+        return  # 幂等
+    if record.status == "ready":
+        raise ValueError(
+            f"delete_meeting 拒绝删除 status=ready 的会议, meeting_id={meeting_id!r}"
+        )
+    if record.status not in ("ingested", "failed"):
+        raise ValueError(
+            f"delete_meeting 仅接受 ingested/failed, "
+            f"收到 status={record.status!r}, meeting_id={meeting_id!r}"
+        )
+    _delete_meeting_rows(conn, meeting_id)
+    _log.info(
+        "sqlite_repo.delete_meeting.done meeting_id=%s status=%s",
+        meeting_id, record.status,
+    )
+
+
+def delete_meeting_any(conn: sqlite3.Connection, meeting_id: str) -> None:
+    """显式破坏性原语: 删除任意 status (含 `ready`) 的会议的所有 SQLite 行。
+
+    与 `delete_meeting` (恢复路径, 拒绝 ready) 区分: 本函数是用户主动「删除会议」的
+    存储入口, 不设 status 门槛。调用方 (service 层) 负责先删 Chroma chunks 再调本函数。
+    不存在该 meeting_id 时静默 no-op (幂等)。
+    """
+    record = get_meeting(conn, meeting_id)
+    if record is None:
+        return  # 幂等
+    _delete_meeting_rows(conn, meeting_id)
+    _log.info(
+        "sqlite_repo.delete_meeting_any.done meeting_id=%s status=%s",
+        meeting_id, record.status,
+    )
 
 
 # ─── Task 40: 单条事项删除 (人工审核误抽) ──────────────────────
@@ -1366,6 +1395,37 @@ def get_decision_ancestors(
 # ─── Task 38: 项目可见性 ──────────────────────────────────────
 
 
+def create_project(
+    conn: sqlite3.Connection,
+    project_id: str,
+    name: str | None = None,
+) -> None:
+    """新建一个项目行 (name 缺省 = id), 供项目页「新建项目」按钮显式调用。
+
+    与 `_ensure_project` (ingest 时按需建行) 互补: 本函数是显式创建入口,
+    用户在项目页建项目即可让项目立即出现在 `list_projects`, 无需等第一次导入会议。
+
+    幂等: `INSERT OR IGNORE` — id 已存在则 no-op (不覆盖已有 name)。
+    """
+    pid = project_id.strip()
+    if not pid:
+        raise ValueError("project_id 不能为空")
+    display_name = (name or "").strip() or pid
+    # 显式事务并 commit: 本函数是独立写入口, 若不 commit, 会在共享连接上遗留
+    # 未提交事务; 下一次 insert_meeting 的 `BEGIN` 将抛
+    # "cannot start a transaction within a transaction" (表现为「阶段 sqlite」报错).
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO projects (id, name) VALUES (?, ?)",
+            (pid, display_name),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+
+
 def list_projects(conn: sqlite3.Connection) -> list[ProjectRecord]:
     """列所有项目 + 各项目 ready 会议数, 按创建时间倒序 (最新在前).
 
@@ -1592,17 +1652,27 @@ def upsert_project_summary(
     tldr: list[str],
     updated_at: datetime,
 ) -> None:
-    """写/更新项目总结。单条 UPDATE, 不建事务 (caller 控制, 如 ingest service 已在 lock 内)。"""
-    conn.execute(
-        "UPDATE projects SET summary = ?, summary_tldr_json = ?, summary_updated_at = ? "
-        "WHERE id = ?",
-        (
-            summary,
-            json.dumps(tldr, ensure_ascii=False, separators=(",", ":")),
-            dt_to_sql(updated_at),
-            project_id,
-        ),
-    )
+    """写/更新项目总结。单条 UPDATE, 显式提交。
+
+    独立写入口 (ingest service 在 lock 内但未包事务): 若不 commit, 会在共享连接上
+    遗留未提交事务, 导致下一次 ingest 的 insert_meeting `BEGIN` 报错。
+    """
+    conn.execute("BEGIN")
+    try:
+        conn.execute(
+            "UPDATE projects SET summary = ?, summary_tldr_json = ?, summary_updated_at = ? "
+            "WHERE id = ?",
+            (
+                summary,
+                json.dumps(tldr, ensure_ascii=False, separators=(",", ":")),
+                dt_to_sql(updated_at),
+                project_id,
+            ),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
 
 
 @dataclass(frozen=True, slots=True)

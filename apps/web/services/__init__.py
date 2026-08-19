@@ -4,6 +4,7 @@ from apps.web.services.ingest import run_ingest_pipeline
 from apps.web.services.lifecycle import ResourceContext, close_resources, init_resources
 from apps.web.services.meetings import (
     copy_meeting,
+    create_project,
     delete_commitment,
     delete_decision,
     get_meeting_detail,
@@ -17,7 +18,7 @@ from apps.web.services.meetings import (
 from apps.web.services.models import CommitmentsByState, IngestProgress, MeetingDetail
 from apps.web.services.qa import ask_question
 from apps.web.services.qa_examples import QuestionExample, build_question_examples, pick_question_round
-from apps.web.services.recovery import reset_meeting
+from apps.web.services.recovery import delete_meeting, reset_meeting
 from mb_core.schemas import SourceRef
 
 __all__ = [
@@ -31,8 +32,10 @@ __all__ = [
     "build_question_examples",
     "close_resources",
     "copy_meeting",
+    "create_project",
     "delete_commitment",
     "delete_decision",
+    "delete_meeting",
     "get_meeting_detail",
     "get_project_summary",
     "init_resources",
