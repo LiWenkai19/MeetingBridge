@@ -8,12 +8,16 @@ import threading
 import pytest
 
 from apps.web.services.meetings import (
+    complete_commitment,
     copy_meeting,
+    create_project,
     delete_commitment,
     delete_decision,
     get_meeting_detail,
+    list_all_commitments,
     list_projects,
     list_ready_meetings,
+    update_commitment,
 )
 from mb_core.pipeline import PipelineOutput, run_pipeline
 from mb_storage.chroma_repo import close_chroma_repo, count_chunks, open_chroma_repo
@@ -92,6 +96,38 @@ def test_list_projects_empty(tmp_path) -> None:
     conn = open_database(tmp_path)
     try:
         assert list_projects(conn, lock=threading.RLock()) == []
+    finally:
+        close_database(conn)
+
+
+def test_create_project_persists_and_is_idempotent(tmp_path) -> None:
+    """create_project 入库 (list_projects 可见), 重复创建幂等, 空 id 拒绝."""
+    conn = open_database(tmp_path)
+    try:
+        lock = threading.RLock()
+        assert create_project(conn, project_id="proj-new", lock=lock) is True
+        # 已入库: list_projects 可见, name 缺省等于 id
+        projects = list_projects(conn, lock=lock)
+        by_id = {p.id: p for p in projects}
+        assert "proj-new" in by_id
+        assert by_id["proj-new"].name == "proj-new"
+        # 幂等: 再建同 id 返回 False, 不报错, 仍只有一行
+        assert create_project(conn, project_id="proj-new", lock=lock) is False
+        assert [p.id for p in list_projects(conn, lock=lock)] == ["proj-new"]
+        # 空 id 拒绝
+        with pytest.raises(ValueError):
+            create_project(conn, project_id="   ", lock=lock)
+    finally:
+        close_database(conn)
+
+
+def test_create_project_custom_name(tmp_path) -> None:
+    conn = open_database(tmp_path)
+    try:
+        lock = threading.RLock()
+        assert create_project(conn, project_id="proj-x", name="显示名", lock=lock) is True
+        by_id = {p.id: p for p in list_projects(conn, lock=lock)}
+        assert by_id["proj-x"].name == "显示名"
     finally:
         close_database(conn)
 
@@ -434,5 +470,115 @@ def test_run_project_summary_empty_project_raises(tmp_path) -> None:
             raise AssertionError("应抛 ValueError")
         except ValueError:
             pass  # expected
+    finally:
+        close_database(conn)
+
+
+def test_complete_commitment_marks_done_and_idempotent(tmp_path, pipeline_output) -> None:
+    """complete_commitment: PENDING→DONE 记 MANUAL transition; 已 DONE/不存在幂等返回 False."""
+    from mb_storage.sqlite_repo import get_transitions_for_commitment
+
+    conn = open_database(tmp_path)
+    try:
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        mid = pipeline_output.raw.meeting_id
+        compare_and_set_meeting_status(conn, mid, expected="ingested", desired="ready")
+        cid = get_commitments_by_meeting(conn, mid)[0].commitment.id
+        lock = threading.RLock()
+
+        assert complete_commitment(conn, commitment_id=cid, lock=lock) is True
+        assert get_commitments_by_meeting(conn, mid)[0].current_state == "DONE"
+
+        history = get_transitions_for_commitment(conn, cid)
+        assert len(history) == 1
+        assert history[0].transition.trigger == "MANUAL"
+        assert history[0].transition.to_state == "DONE"
+        assert history[0].transition.confidence == 1.0
+        assert history[0].transition.evidence_meeting_id is None
+
+        # 已 DONE -> False, 不追加第二条 transition
+        assert complete_commitment(conn, commitment_id=cid, lock=lock) is False
+        assert len(get_transitions_for_commitment(conn, cid)) == 1
+        # 不存在 -> False
+        assert (
+            complete_commitment(
+                conn, commitment_id="ffffffffffffffff#com#00001", lock=lock
+            )
+            is False
+        )
+    finally:
+        close_database(conn)
+
+
+def test_update_commitment_edits_fields(tmp_path, pipeline_output) -> None:
+    """update_commitment: 改 content/owner/deadline; 空 content 抛 ValueError; 不存在 False."""
+    from datetime import UTC, datetime
+
+    conn = open_database(tmp_path)
+    try:
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        mid = pipeline_output.raw.meeting_id
+        compare_and_set_meeting_status(conn, mid, expected="ingested", desired="ready")
+        cid = get_commitments_by_meeting(conn, mid)[0].commitment.id
+        lock = threading.RLock()
+
+        new_deadline = datetime(2026, 9, 1, 0, 0, tzinfo=UTC)
+        assert (
+            update_commitment(
+                conn,
+                commitment_id=cid,
+                content="更新后的待办",
+                owner="新负责人",
+                deadline=new_deadline,
+                lock=lock,
+            )
+            is True
+        )
+        updated = get_commitments_by_meeting(conn, mid)[0]
+        assert updated.commitment.action == "更新后的待办"
+        assert updated.commitment.owner == "新负责人"
+        assert updated.commitment.deadline == new_deadline
+
+        # 空 content -> ValueError
+        with pytest.raises(ValueError):
+            update_commitment(
+                conn, commitment_id=cid, content="   ", owner="x", deadline=None, lock=lock
+            )
+
+        # 不存在 -> False
+        assert (
+            update_commitment(
+                conn,
+                commitment_id="ffffffffffffffff#com#00001",
+                content="x",
+                owner="y",
+                deadline=None,
+                lock=lock,
+            )
+            is False
+        )
+    finally:
+        close_database(conn)
+
+
+def test_list_all_commitments_groups_by_state(tmp_path, pipeline_output) -> None:
+    """Kanban 数据源: list_all_commitments 按 current_state 分组, DONE 也返回."""
+    conn = open_database(tmp_path)
+    try:
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        mid = pipeline_output.raw.meeting_id
+        compare_and_set_meeting_status(conn, mid, expected="ingested", desired="ready")
+        cid = get_commitments_by_meeting(conn, mid)[0].commitment.id
+        lock = threading.RLock()
+
+        grouped = list_all_commitments(conn, lock=lock)
+        assert len(grouped["PENDING"]) == 1
+        assert len(grouped["DONE"]) == 0
+
+        complete_commitment(conn, commitment_id=cid, lock=lock)
+        grouped = list_all_commitments(conn, lock=lock)
+        assert len(grouped["PENDING"]) == 0
+        assert len(grouped["DONE"]) == 1
+        assert grouped["DONE"][0].commitment.id == cid
     finally:
         close_database(conn)

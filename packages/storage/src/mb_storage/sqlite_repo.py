@@ -120,11 +120,12 @@ from mb_core.pipeline import PipelineOutput
 from mb_core.schemas import (
     Commitment,
     CommitmentDraft,
+    CommitmentState,
     Decision,
     StateTransition,
     Utterance,
 )
-from mb_shared.ids import make_meeting_id
+from mb_shared.ids import make_meeting_id, make_transition_id
 
 from mb_storage.mappers import (
     CommitmentWithState,
@@ -766,6 +767,139 @@ def delete_decision(conn: sqlite3.Connection, decision_id: str) -> bool:
     return deleted
 
 
+# ─── Task 44: 手动完成 + 编辑承诺 (Kanban 卡片按钮) ──────────────
+
+
+def _resolve_or_create_participant(
+    conn: sqlite3.Connection,
+    meeting_id: str,
+    display_name: str,
+) -> str | None:
+    """按 display_name 反查 participant, 未命中则补建一行 (幂等可重入)。
+
+    与 `_insert_participants` (批量、不可重入) 不同: SELECT-first 反查, 命中复用;
+    未命中按 `COUNT+1` 分配 seq 新建 (与 `_resolve_or_create_owner` 的 len+1 一致,
+    participants 的 seq 在 `_insert_participants` 里连续分配 1..N, 故 COUNT+1 唯一).
+    display_name 为空/纯空白/"unknown" 返回 None (对应 owner_participant_id 可空)。
+    """
+    name = (display_name or "").strip()
+    if not name or name == "unknown":
+        return None
+    row = conn.execute(
+        "SELECT id FROM participants WHERE meeting_id = ? AND display_name = ?",
+        (meeting_id, name),
+    ).fetchone()
+    if row is not None:
+        return row["id"]
+    cnt = conn.execute(
+        "SELECT COUNT(*) AS n FROM participants WHERE meeting_id = ?",
+        (meeting_id,),
+    ).fetchone()
+    seq = int(cnt["n"]) + 1
+    pid = _make_participant_id(meeting_id, seq)
+    conn.execute(
+        "INSERT INTO participants (id, meeting_id, display_name, unified_person_id) "
+        "VALUES (?, ?, ?, ?)",
+        (pid, meeting_id, name, None),
+    )
+    return pid
+
+
+def _next_transition_seq(conn: sqlite3.Connection, commitment_id: str) -> int:
+    """该 commitment 下一条 state_transition 的 seq = 现有条数 + 1。
+
+    与 commitment_tracker / due_date_scan 里硬编码 seq=1 不同, 这里按实际条数
+    递增, 保证同一 commitment 多次状态变更不撞 PRIMARY KEY (id 前缀相同)。
+    """
+    cnt = conn.execute(
+        "SELECT COUNT(*) AS n FROM state_transitions WHERE commitment_id = ?",
+        (commitment_id,),
+    ).fetchone()
+    return int(cnt["n"]) + 1
+
+
+def complete_commitment(conn: sqlite3.Connection, commitment_id: str) -> bool:
+    """把一条承诺手动标记为 DONE (MANUAL trigger)。
+
+    - 读取当前 current_state; 不存在或已是 DONE -> 返回 False (幂等 no-op)。
+    - 追加一条 `StateTransition(current → DONE, trigger=MANUAL, confidence=1.0)`
+      并更新 commitments.current_state (走 `append_state_transition` 单事务)。
+
+    返回: 是否实际发生状态变更。
+    """
+    row = conn.execute(
+        "SELECT current_state FROM commitments WHERE id = ?", (commitment_id,)
+    ).fetchone()
+    if row is None:
+        return False
+    current = row["current_state"]
+    if current == "DONE":
+        return False
+    now = datetime.now(UTC)
+    transition = StateTransition(
+        commitment_id=commitment_id,
+        from_state=cast(CommitmentState, current),
+        to_state="DONE",
+        transition_time=now,
+        trigger="MANUAL",
+        confidence=1.0,
+        evidence_meeting_id=None,
+        evidence_chunk_id=None,
+        reasoning="用户在 Kanban 手动标记完成",
+    )
+    append_state_transition(
+        conn,
+        transition,
+        transition_id=make_transition_id(commitment_id, _next_transition_seq(conn, commitment_id)),
+        new_state="DONE",
+    )
+    return True
+
+
+def update_commitment(
+    conn: sqlite3.Connection,
+    commitment_id: str,
+    *,
+    content: str,
+    owner: str,
+    deadline: datetime | None,
+) -> bool:
+    """手动编辑一条承诺的 content / owner / deadline。
+
+    - `content` 必填非空 (DDL NOT NULL, 空串无意义) -> 空则 raise ValueError。
+    - `owner`: 经 `_resolve_or_create_participant` 反查/补建 participant; 空/unknown
+      -> owner_participant_id=None (round-trip 读回 owner="unknown")。
+    - `deadline`: tz-aware datetime 或 None (None = 清除截止日期)。
+    - 单事务包裹 SELECT + (可能) INSERT participant + UPDATE。
+
+    返回: 是否实际更新到 (commitment 不存在返回 False)。
+    """
+    content_stripped = content.strip()
+    if not content_stripped:
+        raise ValueError("待办内容不能为空")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT meeting_id FROM commitments WHERE id = ?", (commitment_id,)
+        ).fetchone()
+        if row is None:
+            conn.rollback()
+            return False
+        meeting_id = row["meeting_id"]
+        owner_pid = _resolve_or_create_participant(conn, meeting_id, owner)
+        due_sql = dt_to_sql(deadline) if deadline is not None else None
+        cur = conn.execute(
+            "UPDATE commitments SET content = ?, owner_participant_id = ?, due_date = ? "
+            "WHERE id = ?",
+            (content_stripped, owner_pid, due_sql, commitment_id),
+        )
+        conn.commit()
+        return cur.rowcount == 1
+    except Exception:
+        conn.rollback()
+        raise
+
+
 # ─── Task 24
 
 
@@ -1252,6 +1386,33 @@ def list_open_commitments(
     return [row_to_commitment(row) for row in rows]
 
 
+def list_commitments(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+) -> list[CommitmentWithState]:
+    """跨会议列出**全部**承诺 (不限状态), 供 Kanban 按 current_state 分组。
+
+    与 `list_open_commitments` 的唯一区别: 不加 `current_state='PENDING'` 过滤,
+    DONE/MODIFIED/UNKNOWN 也返回 (Kanban 四栏都可见)。`m.status='ready'` 仍保留。
+    """
+    params: list[object] = []
+    predicates: list[str] = ["m.status = 'ready'"]
+    if project_id is not None:
+        predicates.append("m.project_id = ?")
+        params.append(project_id)
+    sql = (
+        "SELECT c.*, p.display_name AS owner_display_name "
+        "FROM commitments AS c "
+        "JOIN meetings AS m ON m.id = c.meeting_id "
+        "LEFT JOIN participants AS p ON p.id = c.owner_participant_id "
+        "WHERE " + " AND ".join(predicates) + " "
+        "ORDER BY c.due_date ASC, c.created_at ASC"
+    )
+    rows = _execute_rows(conn, sql, tuple(params))
+    return [row_to_commitment(row) for row in rows]
+
+
 def append_state_transition(
     conn: sqlite3.Connection,
     transition: StateTransition,
@@ -1364,6 +1525,29 @@ def get_decision_ancestors(
 
 
 # ─── Task 38: 项目可见性 ──────────────────────────────────────
+
+
+def create_project(
+    conn: sqlite3.Connection,
+    project_id: str,
+    *,
+    name: str | None = None,
+) -> bool:
+    """显式创建项目行 (幂等)。返回 True 表示新建, False 表示已存在。
+
+    UI 新建项目入口。区别于 `_ensure_project` (会议插入时的隐式兜底, project_id=None
+    直接跳过): 这里要求 project_id 非空, name 缺省等于 id。
+    `INSERT OR IGNORE` 靠 id PRIMARY KEY 兜住重复, 与 `_ensure_project` 同语义。
+    """
+    pid = project_id.strip()
+    if not pid:
+        raise ValueError("project_id 不能为空")
+    display = (name or "").strip() or pid
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO projects (id, name) VALUES (?, ?)",
+        (pid, display),
+    )
+    return cur.rowcount == 1
 
 
 def list_projects(conn: sqlite3.Connection) -> list[ProjectRecord]:

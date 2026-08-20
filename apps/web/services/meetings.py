@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 
@@ -12,7 +13,9 @@ from mb_storage.sqlite_repo import (
     ProjectRecord,
     ProjectSummaryRecord,
     TimelineEvent,
+    complete_commitment as _complete_commitment,
     copy_meeting_to_project as _copy_meeting_to_project,
+    create_project as _create_project,
     delete_commitment as _delete_commitment,
     delete_decision as _delete_decision,
     get_commitments_by_meeting,
@@ -20,10 +23,11 @@ from mb_storage.sqlite_repo import (
     get_meeting,
     get_project_summary as _get_project_summary,
     get_utterances_by_meeting,
+    list_commitments as _list_commitments,
     list_meetings as _list_meetings,
-    list_open_commitments,
     list_project_timeline as _list_project_timeline,
     list_projects as _list_projects,
+    update_commitment as _update_commitment,
 )
 
 from apps.web.services.models import CommitmentsByState, MeetingDetail
@@ -98,7 +102,7 @@ def list_all_commitments(
 ) -> CommitmentsByState:
     """Return all tracked commitments grouped by current state."""
     with lock:
-        raw = list_open_commitments(conn, project_id=project_id)
+        raw = _list_commitments(conn, project_id=project_id)
     result: CommitmentsByState = {
         "PENDING": [],
         "DONE": [],
@@ -121,6 +125,18 @@ def list_projects(
     """列所有项目 + 各项目 ready 会议数 (创建时间倒序), 供项目概览区展示."""
     with lock:
         return _list_projects(conn)
+
+
+def create_project(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str,
+    name: str | None = None,
+    lock: threading.RLock,
+) -> bool:
+    """新建项目 (幂等)。返回 True 表示新建, False 表示已存在。"""
+    with lock:
+        return _create_project(conn, project_id, name=name)
 
 
 def copy_meeting(
@@ -164,6 +180,37 @@ def delete_decision(
     """删一条 decision (人工审核误抽)."""
     with lock:
         return _delete_decision(conn, decision_id)
+
+
+def complete_commitment(
+    conn: sqlite3.Connection,
+    *,
+    commitment_id: str,
+    lock: threading.RLock,
+) -> bool:
+    """把一条承诺手动标记为 DONE (MANUAL trigger)。幂等: 已 DONE/不存在返回 False。"""
+    with lock:
+        return _complete_commitment(conn, commitment_id)
+
+
+def update_commitment(
+    conn: sqlite3.Connection,
+    *,
+    commitment_id: str,
+    content: str,
+    owner: str,
+    deadline: datetime | None,
+    lock: threading.RLock,
+) -> bool:
+    """手动编辑承诺的 content / owner / deadline。content 空抛 ValueError。"""
+    with lock:
+        return _update_commitment(
+            conn,
+            commitment_id,
+            content=content,
+            owner=owner,
+            deadline=deadline,
+        )
 
 
 def get_project_summary(

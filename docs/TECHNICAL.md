@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-08-10 (Task 43 时间线会议级粒度 + 导入填日期 + 按 meeting_date 比例分布; 117 tests, 6 pages, ruff+mypy 双绿)
+- **最后更新**: 2026-08-18 (Task 44 手动完成/编辑承诺 + Kanban 四栏数据源修正; 137 tests, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -1070,11 +1070,13 @@ asyncio.run(main())
 | 41 | 项目页 + 从其他项目导入 + 列表点击进详情: 新增 `6_projects.py` 页 (项目列表视图: 卡片grid+新建项目; 项目详情视图: 本项目会议列表+「从其他项目导入」selectbox 选源会议 copy_meeting 过来); 2_meeting_list 会议标题改按钮点击 switch_page 跳详情页 (st.query_params 传 meeting_id, 详情页已支持读); streamlit_app 注册第 6 页导航; test_page_imports 白名单加 pathlib | apps/web/pages/{6_projects,2_meeting_list}.py + streamlit_app.py + tests/web/test_page_imports.py | 1 (暂免) |
 | 42 | 项目级总结 + 进度视图: `run_project_summary` Pass (基于项目会议 Pass4 摘要+决策+承诺二次聚合 LLM, ProjectSummary schema); projects 表 v3 加 summary/tldr_json/updated_at 列; ingest created 后自动更新 (对称 tracker); 6_projects 项目详情视图加概况区 + 时间线 (会议/决策/状态变化 DESC) + 仪表盘 (会议数/待办/已完成/超期); copy 不自动触发 (保持纯同步) | packages/core/src/mb_core/{schemas,passes/project_summary}.py + packages/storage/src/mb_storage/{schema,sqlite_repo}.py + apps/web/services/{ingest,meetings,__init__}.py + pages/6_projects.py + packages/llm/src/mb_llm/{client,testing}.py + tests/web/test_services_meetings.py + docs/adr/011 | 1 (暂免) |
 | 43 | 时间线会议级粒度 + 导入填日期: 1_ingest 加 date_input (可选); pipeline `_resolve_temporal_context` 加 meeting_date_override (source=user_input 优先); MeetingDateSource 加 user_input; list_project_timeline 改返回会议级 TimelineEvent (每会议+decisions/commitments 聚合); 6_projects SVG 改每会议一个标记按 meeting_date 比例分布 + hover 弹卡 | apps/web/pages/{1_ingest,6_projects}.py + apps/web/services/ingest.py + packages/core/src/mb_core/{pipeline,schemas}.py + packages/storage/src/mb_storage/sqlite_repo.py + tests/web/test_services_meetings.py | 1 (暂免) |
+| bugfix | 新建项目未入库: 6_projects「新建项目」按钮只写 st.query_params 未落库, 项目页永远不更新。新增 `create_project` (sqlite_repo 公共 API, `INSERT OR IGNORE` 幂等, 空 id 抛 ValueError) + service facade + __init__ 导出, 新建按钮先 `create_project` 再跳详情 | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + apps/web/pages/6_projects.py + tests/web/test_services_meetings.py | 0 (bugfix; 3 新用例) |
+| 44 | 手动完成/编辑承诺 (Kanban 卡片按钮): `complete_commitment` (MANUAL trigger 追加 StateTransition → DONE, 幂等, 按条数递增 transition seq 避开已有 seq=1 撞 PK) + `update_commitment` (编辑 content/owner/deadline, 空 content 抛 ValueError, owner 反查/补建 participant) + `list_commitments` (全状态, 修正 `list_all_commitments` 原来只扫 PENDING 导致 DONE/MODIFIED/UNKNOWN 栏永远为空的 bug) + 5_kanban/6_projects 每张待办卡片加「完成」「编辑」按钮 (编辑用 `@st.dialog` 弹窗) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + apps/web/pages/{5_kanban,6_projects}.py + tests/web/test_services_meetings.py | 0 (用户指示; 3 新用例) |
 | bugfix | 3 bug (日期解析 search 改非 fullmatch / Pass2 跨 chunk 去重 prompt / Pass4 摘要过长减长度) + Pass2 strict utterance whitelist + eval rate-limit guard (3s sleep) + smart quotes merge artifact 修 | packages/core/src/mb_core/passes/{pass2_extract,pass4_summary}.py + pipeline.py + ingest/upload.py + evals/run_loreal_eval.py | 0 (PR 合并, 未跑对抗审查; 引入 29 ruff + 2 mypy 回归, 见 §7.4) |
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 | 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **43 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43) 全部完成 + 4 bugfix; 117 tests pass**。时间线会议级粒度 + 导入填日期按比例分布。**注: Task 31-43 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix; 137 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1405,6 +1407,33 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   落地: 1_ingest.py + 6_projects.py + ingest.py + pipeline.py + schemas.py + sqlite_repo.py
   + tests/web/test_services_meetings.py。
   **117 tests pass, ruff 0, mypy 0。** 时间线按真实日期比例分布, 不再挤一起。
+- 2026-08-18 · **bugfix 新建项目未入库**:
+  用户试用发现: 6_projects 页点「新建项目」后项目列表不更新。根因是 Task 41 的新建按钮只写
+  `st.query_params["project_id"]` (跳详情视图), 从未 INSERT projects 表, 所以 list_projects 永远读不到。
+  (1) `sqlite_repo.create_project(conn, project_id, *, name=None) -> bool`: 公共 API, 显式入库,
+      `INSERT OR IGNORE` 幂等 (重复建同 id 返回 False 不报错), 空 id 抛 ValueError; 区别于
+      `_ensure_project` (会议插入时的隐式兜底)。
+  (2) service facade `create_project(conn, *, project_id, name, lock)` + __init__ 导出。
+  (3) 6_projects 新建按钮改先 `create_project` 再设 query_params 跳详情。
+  落地: sqlite_repo.py + services/{meetings,__init__}.py + pages/6_projects.py
+  + tests/web/test_services_meetings.py (新 3 用例: 入库可见/幂等+空 id 拒绝/自定义 name)。
+  **134 tests pass, ruff 0, mypy 0。**
+- 2026-08-18 · **Task 44 手动完成/编辑承诺 + Kanban 四栏数据源修正**:
+  用户需求: 全局 + 项目承诺看板的每张待办卡片加「完成」「编辑」按钮。
+  (1) `sqlite_repo.complete_commitment(conn, id) -> bool`: 追加 StateTransition(current→DONE,
+      trigger=MANUAL, confidence=1.0) 并更新 current_state; 已 DONE/不存在幂等返回 False;
+      transition seq 按条数 COUNT+1 递增 (避开 commitment_tracker/due_date_scan 硬编码 seq=1
+      撞 PRIMARY KEY 的坑)。
+  (2) `sqlite_repo.update_commitment(conn, id, *, content, owner, deadline) -> bool`: 编辑
+      content/owner/deadline, 空 content 抛 ValueError, owner 经 `_resolve_or_create_participant`
+      反查/补建 participant, 单事务。
+  (3) 修 Kanban 数据源 bug: `list_all_commitments` 原来调 `list_open_commitments` (只扫 PENDING),
+      DONE/MODIFIED/UNKNOWN 三栏永远为空 —— 新增 `sqlite_repo.list_commitments` (全状态) 替换。
+  (4) 5_kanban + 6_projects 每张卡片加「完成」(非 DONE 才显示) +「编辑」(st.dialog 弹窗,
+      编辑 content/owner/deadline, 日期未变保留原时刻)。
+  落地: sqlite_repo.py + services/{meetings,__init__}.py + pages/{5_kanban,6_projects}.py
+  + tests/web/test_services_meetings.py (新 3 用例)。
+  **137 tests pass, ruff 0, mypy 0。** Kanban 可手动完成/编辑承诺, 四栏真实可见。
 - 2026-08-01 · **Task 42 项目级总结 + 进度视图** (ADR-011):
   产品定位: 项目进行中任意人加入, 通过项目概况+进度跟踪快速上手。避开与腾讯会议单会议总结竞争。
   (1) `run_project_summary` Pass: 读项目下 ready 会议的 Pass4 摘要+决策+承诺, LLM 聚合成

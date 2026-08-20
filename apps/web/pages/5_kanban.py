@@ -2,9 +2,17 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, time
+
 import streamlit as st
 
-from apps.web.services import ResourceContext, list_all_commitments
+from apps.web.services import (
+    ResourceContext,
+    complete_commitment,
+    list_all_commitments,
+    list_projects,
+    update_commitment,
+)
 
 
 _STATE_LABELS = {
@@ -15,21 +23,55 @@ _STATE_LABELS = {
 }
 
 
+@st.dialog("编辑待办事项")
+def _edit_dialog(ctx: ResourceContext, commitment) -> None:
+    """弹窗编辑一条承诺的 content / owner / deadline。"""
+    action = st.text_area("待办内容", value=commitment.action, height=120)
+    owner = st.text_input(
+        "负责人",
+        value="" if commitment.owner == "unknown" else commitment.owner,
+    )
+    default_date = commitment.deadline.date() if commitment.deadline else None
+    picked = st.date_input("截止日期", value=default_date)
+    if st.button("保存", type="primary"):
+        if picked:
+            if commitment.deadline and commitment.deadline.date() == picked:
+                deadline = commitment.deadline  # 日期未变则保留原时刻
+            else:
+                deadline = datetime.combine(picked, time.min, tzinfo=UTC)
+        else:
+            deadline = None
+        update_commitment(
+            ctx.conn,
+            commitment_id=commitment.id,
+            content=action,
+            owner=owner,
+            deadline=deadline,
+            lock=ctx.lock,
+        )
+        st.toast("已更新")
+        st.rerun()
+
+
 def main() -> None:
     st.title("承诺看板")
     st.caption("跨会议承诺/待办追踪，按当前状态分组。每次导入新会议后自动检测更新。")
 
     ctx: ResourceContext = st.session_state["resource_ctx"]
 
-    # ── Project filter ──
-    project_id = st.sidebar.text_input(
-        "项目 ID（可选）",
-        placeholder="限定项目范围",
-        key="kanban_project_id",
+    # ── Project filter (sidebar selectbox 下拉) ──
+    projects = list_projects(ctx.conn, lock=ctx.lock)
+    project_ids = [p.id for p in projects]
+    filter_options = ["全部", *project_ids]
+    prev = st.session_state.get("kanban_project_choice", "全部")
+    index = filter_options.index(prev) if prev in filter_options else 0
+    choice = st.sidebar.selectbox(
+        "项目筛选",
+        filter_options,
+        index=index,
+        key="kanban_project_choice",
     )
-    normalized_project = project_id.strip() if project_id else None
-    if normalized_project == "":
-        normalized_project = None
+    normalized_project = None if choice == "全部" else choice
 
     groupings = list_all_commitments(
         ctx.conn, lock=ctx.lock, project_id=normalized_project
@@ -75,6 +117,13 @@ def main() -> None:
                     if c.deadline_expression:
                         st.caption(f"原文: {c.deadline_expression}")
                     st.caption(f"`{c.id[:20]}…`")
+                    b1, b2 = st.columns(2)
+                    if state != "DONE" and b1.button("完成", key=f"done_{c.id}", use_container_width=True):
+                        complete_commitment(ctx.conn, commitment_id=c.id, lock=ctx.lock)
+                        st.toast("已标记完成")
+                        st.rerun()
+                    if b2.button("编辑", key=f"edit_{c.id}", use_container_width=True):
+                        _edit_dialog(ctx, c)
 
 
 if __name__ == "__main__":

@@ -2,21 +2,55 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, time
 from pathlib import Path
 
 import streamlit as st
 
 from apps.web.services import (
     ResourceContext,
+    complete_commitment,
     copy_meeting,
+    create_project,
     get_project_summary,
     list_all_commitments,
     list_project_timeline,
     list_projects,
     list_ready_meetings,
+    update_commitment,
 )
 
 _DETAIL_PAGE = Path(__file__).resolve().parent / "3_meeting_detail.py"
+
+
+@st.dialog("编辑待办事项")
+def _edit_dialog(ctx: ResourceContext, commitment) -> None:
+    """弹窗编辑一条承诺的 content / owner / deadline。"""
+    action = st.text_area("待办内容", value=commitment.action, height=120)
+    owner = st.text_input(
+        "负责人",
+        value="" if commitment.owner == "unknown" else commitment.owner,
+    )
+    default_date = commitment.deadline.date() if commitment.deadline else None
+    picked = st.date_input("截止日期", value=default_date)
+    if st.button("保存", type="primary"):
+        if picked:
+            if commitment.deadline and commitment.deadline.date() == picked:
+                deadline = commitment.deadline  # 日期未变则保留原时刻
+            else:
+                deadline = datetime.combine(picked, time.min, tzinfo=UTC)
+        else:
+            deadline = None
+        update_commitment(
+            ctx.conn,
+            commitment_id=commitment.id,
+            content=action,
+            owner=owner,
+            deadline=deadline,
+            lock=ctx.lock,
+        )
+        st.toast("已更新")
+        st.rerun()
 
 
 def _escape(s: str) -> str:
@@ -103,6 +137,7 @@ def _render_project_list(ctx: ResourceContext) -> None:
             if not pid:
                 st.error("项目 ID 不能为空")
             else:
+                create_project(ctx.conn, project_id=pid, lock=ctx.lock)
                 st.query_params["project_id"] = pid
                 st.rerun()
 
@@ -162,6 +197,53 @@ def _render_project_detail(ctx: ResourceContext, project_id: str) -> None:
     d3.metric("已完成", done)
     d4.metric("超期/未知", unknown)
 
+    # ── 项目待办看板 (四栏: 待处理/已完成/已变更/状态未知) ──────
+    total_comm = sum(len(v) for v in commitments.values())
+    rate = done / total_comm if total_comm else 0.0
+    st.subheader("📋 项目待办")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("总承诺", total_comm)
+    c2.metric("已完成", done)
+    c3.metric("待办", pending)
+    c4.metric("完成率", f"{rate:.0%}")
+    st.progress(rate)
+    if total_comm == 0:
+        st.caption("本项目暂无待办记录。")
+    else:
+        state_labels = {
+            "PENDING": ("⏳ 待处理", "#f0ad4e"),
+            "DONE": ("✅ 已完成", "#5cb85c"),
+            "MODIFIED": ("🔄 已变更", "#5bc0de"),
+            "UNKNOWN": ("❓ 状态未知", "#d9534f"),
+        }
+        cols = st.columns(4)
+        for col, (state, label_color) in zip(
+            cols,
+            [("PENDING", state_labels["PENDING"]), ("DONE", state_labels["DONE"]),
+             ("MODIFIED", state_labels["MODIFIED"]), ("UNKNOWN", state_labels["UNKNOWN"])],
+        ):
+            label, color = label_color
+            entries = commitments.get(state, [])
+            with col:
+                st.markdown(
+                    f"<span style='color:{color};font-weight:bold'>{label} ({len(entries)})</span>",
+                    unsafe_allow_html=True,
+                )
+                for entry in entries:
+                    c = entry.commitment
+                    with st.container(border=True):
+                        st.markdown(f"**{c.owner}**")
+                        st.caption(c.action)
+                        if c.deadline:
+                            st.caption(f"截止: {c.deadline.strftime('%Y-%m-%d')}")
+                        b1, b2 = st.columns(2)
+                        if state != "DONE" and b1.button("完成", key=f"proj_done_{c.id}", use_container_width=True):
+                            complete_commitment(ctx.conn, commitment_id=c.id, lock=ctx.lock)
+                            st.toast("已标记完成")
+                            st.rerun()
+                        if b2.button("编辑", key=f"proj_edit_{c.id}", use_container_width=True):
+                            _edit_dialog(ctx, c)
+
     # ── 进度时间线 (SVG 进度轴, 每标记一场会议) ─────────────────
     events = list_project_timeline(ctx.conn, project_id=project_id, lock=ctx.lock)
     if events:
@@ -179,12 +261,12 @@ def _render_project_detail(ctx: ResourceContext, project_id: str) -> None:
                         st.markdown(f"- {d}")
                 if e.pending_commitments:
                     st.markdown("**⏳ 待办承诺**")
-                    for c in e.pending_commitments:
-                        st.markdown(f"- {c}")
+                    for pc in e.pending_commitments:
+                        st.markdown(f"- {pc}")
                 if e.done_commitments:
                     st.markdown("**✅ 已完成承诺**")
-                    for c in e.done_commitments:
-                        st.markdown(f"- {c}")
+                    for dc in e.done_commitments:
+                        st.markdown(f"- {dc}")
                 if not (e.decisions or e.pending_commitments or e.done_commitments):
                     st.caption("本场会议无决策/承诺记录。")
 
