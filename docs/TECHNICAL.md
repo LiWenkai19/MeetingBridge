@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-08-18 (Task 44 手动完成/编辑承诺 + Kanban 四栏数据源修正; 137 tests, ruff+mypy 双绿)
+- **最后更新**: 2026-08-20 (PR #8 合并: 会议删除/delete_meeting_any + 导入页新建项目落库 + 会议名称兜底; 145 tests, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -1076,7 +1076,7 @@ asyncio.run(main())
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 | 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix; 137 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix; 145 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免)**。
 
 ### 6.3 W1 收官验证
 
@@ -1434,6 +1434,22 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   落地: sqlite_repo.py + services/{meetings,__init__}.py + pages/{5_kanban,6_projects}.py
   + tests/web/test_services_meetings.py (新 3 用例)。
   **137 tests pass, ruff 0, mypy 0。** Kanban 可手动完成/编辑承诺, 四栏真实可见。
+- 2026-08-20 · **PR #8 合并 (同事 wyj070323-hub): 会议删除 + 导入页新建项目落库 + 会议名称兜底**:
+  (1) 会议列表每场 ready 会议加「删除」popover (二次确认, 不可恢复): 存储层拆出
+      `delete_meeting_any` (任意 status 破坏性原语, 幂等), 原 `delete_meeting` 保持
+      恢复路径 gate 契约 (拒绝 ready); service 层 `services/recovery.delete_meeting`
+      只收 ready, 先删 Chroma chunks 再删 SQLite 级联。
+  (2) 导入页「新建项目」显式落库 (1_ingest 建 project 先 `create_project` 再 ingest)。
+  (3) 会议名称兜底: pipeline `_resolve_meeting_title` (Pass1 标题 -> Pass4 tldr[0] ->
+      首条 utterance 截 50 字 -> 「未命名会议」), `_run_pass4_safe` 改返回
+      `(Pass4Result, succeeded)`; 落库不再出现 "(untitled meeting)"。
+  (4) `upsert_project_summary` 补显式事务 commit (修共享连接事务泄漏 -> 下一次
+      insert_meeting BEGIN 报错的 bug)。
+  (5) UI 文案「项目 ID」->「项目名称」。
+  **冲突解决**: 与 Task 44 的 `create_project` 重叠 -- 取 bool 返回值 (Task 44) +
+  显式事务 commit (PR #8); services facade 取 bool 版; 测试两侧合并为 2 用例。
+  落地: 见 git log `Merge PR #8` (0e83a06)。
+  **合并后 145 tests pass, ruff 0, mypy 0。**
 - 2026-08-01 · **Task 42 项目级总结 + 进度视图** (ADR-011):
   产品定位: 项目进行中任意人加入, 通过项目概况+进度跟踪快速上手。避开与腾讯会议单会议总结竞争。
   (1) `run_project_summary` Pass: 读项目下 ready 会议的 Pass4 摘要+决策+承诺, LLM 聚合成
