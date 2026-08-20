@@ -101,20 +101,21 @@ def test_list_projects_empty(tmp_path) -> None:
 
 
 def test_create_project_persists_and_is_idempotent(tmp_path) -> None:
-    """create_project 入库 (list_projects 可见), 重复创建幂等, 空 id 拒绝."""
+    """create_project 入库 (list_projects 可见, 0 ready 会议也返回), 重复创建幂等, 空 id 拒绝."""
     conn = open_database(tmp_path)
     try:
         lock = threading.RLock()
         assert create_project(conn, project_id="proj-new", lock=lock) is True
-        # 已入库: list_projects 可见, name 缺省等于 id
+        # 已入库: list_projects 可见, name 缺省等于 id, 空项目 meeting_count=0
         projects = list_projects(conn, lock=lock)
-        by_id = {p.id: p for p in projects}
-        assert "proj-new" in by_id
-        assert by_id["proj-new"].name == "proj-new"
-        # 幂等: 再建同 id 返回 False, 不报错, 仍只有一行
-        assert create_project(conn, project_id="proj-new", lock=lock) is False
+        assert [p.id for p in projects] == ["proj-new"]
+        assert projects[0].name == "proj-new"
+        assert projects[0].meeting_count == 0
+        # 幂等: 再建同 id 返回 False, 不报错, 不覆盖已有 name
+        assert create_project(conn, project_id="proj-new", name="改名", lock=lock) is False
         assert [p.id for p in list_projects(conn, lock=lock)] == ["proj-new"]
-        # 空 id 拒绝
+        assert list_projects(conn, lock=lock)[0].name == "proj-new"
+        # 空 / 全空白 id 拒绝
         with pytest.raises(ValueError):
             create_project(conn, project_id="   ", lock=lock)
     finally:

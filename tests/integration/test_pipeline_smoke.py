@@ -214,6 +214,10 @@ async def test_pipeline_pass1_llm_exception_fallback(
     assert output.extraction.pass1.confidence == 0.0
     assert output.extraction.pass1.chunks == []
 
+    # 会议名称兜底: Pass1+Pass4 都失败时, 标题不再落库 "(untitled meeting)"
+    assert output.extraction.pass1.title != "(untitled meeting)"
+    assert output.extraction.pass1.title  # 非空 (首条 utterance 截断)
+
     # Pass2 全 chunk 失败 → decisions/commitments 空 (pass2_chunk_failed 静默跳过)
     assert output.extraction.pass2.decisions == []
     assert output.extraction.pass2.commitments == []
@@ -224,6 +228,46 @@ async def test_pipeline_pass1_llm_exception_fallback(
     # 调用轨迹: Pass1 首次调用一定发起 (即使抛 IndexError, FakeLLM.calls 已 append)
     call_pass_names = [c.pass_name for c in fake.calls]
     assert call_pass_names[0] == "pass1"
+
+
+def test_resolve_meeting_title_fallback(
+    tiny_srt_multi: str,
+    pass1_fixture_factory,
+    pass4_fixture: Pass4Result,
+) -> None:
+    """会议名称兜底: Pass1 占位时用 Pass4 tldr[0] / 首条 utterance 替代 "(untitled meeting)"。
+
+    直接单测 _resolve_meeting_title (纯函数), 覆盖:
+    1. Pass1 成功 → 保留 Pass1 标题;
+    2. Pass1 占位 + Pass4 成功 → 用 Pass4 首条 TL;DR;
+    3. Pass1 占位 + Pass4 失败 → 首条 utterance 截断 (非空, 非占位串)。
+    """
+    from mb_core.ingest.upload import UploadAdapter
+    from mb_core.pipeline import _resolve_meeting_title
+
+    raw = UploadAdapter(raw_text=tiny_srt_multi).fetch()
+    pass1_ok = pass1_fixture_factory(raw.meeting_id, 4)  # title="测试会议"
+
+    # 1. Pass1 成功 → 保留 Pass1 标题
+    assert (
+        _resolve_meeting_title(pass1_ok, pass4_fixture, raw, pass4_succeeded=True)
+        == "测试会议"
+    )
+
+    # 2. Pass1 占位 + Pass4 成功 → 用 Pass4 首条 TL;DR
+    pass1_placeholder = pass1_ok.model_copy(update={"title": "(untitled meeting)"})
+    assert (
+        _resolve_meeting_title(
+            pass1_placeholder, pass4_fixture, raw, pass4_succeeded=True
+        )
+        == pass4_fixture.tldr[0]
+    )
+
+    # 3. Pass1 占位 + Pass4 失败 → 首条 utterance 截断 (非空, 非占位串)
+    fallback = _resolve_meeting_title(
+        pass1_placeholder, pass4_fixture, raw, pass4_succeeded=False
+    )
+    assert fallback and fallback != "(untitled meeting)"
 
 
 # ─── Pass4 兜底: LLM 异常 → placeholder Pass4Result ────────────

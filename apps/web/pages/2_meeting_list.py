@@ -8,6 +8,7 @@ import streamlit as st
 
 from apps.web.services import (
     ResourceContext,
+    delete_meeting,
     list_projects,
     list_ready_meetings,
     list_stuck_meetings,
@@ -65,7 +66,7 @@ def main() -> None:
 
     for meeting in meetings:
         with st.container(border=True):
-            col1, col2, col3, col4 = st.columns([3, 1, 1, 1])
+            col1, col2, col3, col4, col5 = st.columns([3, 1, 1, 1, 1])
             if col1.button(meeting.title or "未命名会议", key=f"open_{meeting.id}", use_container_width=True):
                 st.session_state["pending_meeting_id"] = meeting.id
                 st.query_params["meeting_id"] = meeting.id
@@ -73,6 +74,14 @@ def main() -> None:
             col2.markdown(f"`{meeting.id[:8]}…`")
             col3.caption(f"日期: {meeting.meeting_date or '—'}")
             col4.caption(f"来源: {meeting.source or '—'}")
+            with col5.popover("删除", help="删除该会议（不可恢复）"):
+                st.write("删除后不可恢复：将删除该会议的全部转写、决议、承诺与索引。")
+                if st.button("确认删除", key=f"confirm_del_{meeting.id}", type="primary"):
+                    if delete_meeting(ctx.conn, ctx.chroma, meeting.id, lock=ctx.lock):
+                        st.toast(f"已删除会议 `{meeting.id[:8]}…`")
+                        st.rerun()
+                    else:
+                        st.toast("删除失败，请刷新后重试")
             st.caption(
                 f"项目: `{meeting.project_id or '无'}` · "
                 f"状态: `{meeting.status}`"

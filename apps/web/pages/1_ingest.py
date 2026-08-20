@@ -11,6 +11,7 @@ import streamlit as st
 from apps.web.services import (
     IngestProgress,
     ResourceContext,
+    create_project,
     list_projects,
     run_ingest_pipeline,
 )
@@ -92,7 +93,7 @@ def main() -> None:
     options = ["（不归属项目）", *project_ids, "➕ 新建项目…"]
     choice = st.selectbox("项目", options, index=0, key="ingest_project_choice")
     if choice == "➕ 新建项目…":
-        new_id = st.text_input("新项目 ID", placeholder="如 proj-q3")
+        new_id = st.text_input("新项目名称", placeholder="如 proj-q3", key="ingest_new_project_id")
         normalized_project_id = new_id.strip() if new_id and new_id.strip() else None
     elif choice == "（不归属项目）":
         normalized_project_id = None
@@ -110,6 +111,13 @@ def main() -> None:
 
     disabled = not final_text
     if st.button("导入并持久化", disabled=disabled, type="primary"):
+        # 新建项目时显式落库, 让项目立即出现在项目列表, 不依赖 pipeline 内部的
+        # _ensure_project。此前选择「新建项目」但未真正写库, 会议 project_id 为空 -> 显示「无」。
+        if choice == "➕ 新建项目…":
+            if not normalized_project_id:
+                st.error("请先输入新项目名称")
+                st.stop()
+            create_project(ctx.conn, project_id=normalized_project_id, lock=ctx.lock)
         events: queue.Queue[IngestProgress] = queue.Queue()
         result_container: list[tuple[object | None, object | None]] = []
         thread = threading.Thread(

@@ -20,7 +20,7 @@ from apps.web.services.meetings import (
 from apps.web.services.models import CommitmentsByState, IngestProgress, MeetingDetail
 from apps.web.services.qa import ask_question
 from apps.web.services.qa_examples import QuestionExample, build_question_examples, pick_question_round
-from apps.web.services.recovery import reset_meeting
+from apps.web.services.recovery import delete_meeting, reset_meeting
 from mb_core.schemas import SourceRef
 
 __all__ = [
@@ -38,6 +38,7 @@ __all__ = [
     "create_project",
     "delete_commitment",
     "delete_decision",
+    "delete_meeting",
     "get_meeting_detail",
     "get_project_summary",
     "init_resources",

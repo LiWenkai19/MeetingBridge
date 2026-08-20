@@ -134,7 +134,7 @@ def create_project(
     name: str | None = None,
     lock: threading.RLock,
 ) -> bool:
-    """新建项目 (幂等)。返回 True 表示新建, False 表示已存在。"""
+    """新建项目 (幂等)。返回 True 表示新建, False 表示已存在 (不覆盖已有 name)。"""
     with lock:
         return _create_project(conn, project_id, name=name)
 
