@@ -11,10 +11,13 @@ from apps.web.services.meetings import (
     get_meeting_detail,
     get_project_summary,
     list_all_commitments,
+    list_contradictions,
+    list_decision_paths,
     list_project_timeline,
     list_projects,
     list_ready_meetings,
     list_stuck_meetings,
+    set_contradiction_status,
     update_commitment,
 )
 from apps.web.services.models import CommitmentsByState, IngestProgress, MeetingDetail
@@ -43,6 +46,8 @@ __all__ = [
     "get_project_summary",
     "init_resources",
     "list_all_commitments",
+    "list_contradictions",
+    "list_decision_paths",
     "list_project_timeline",
     "list_projects",
     "list_ready_meetings",
@@ -50,5 +55,6 @@ __all__ = [
     "pick_question_round",
     "reset_meeting",
     "run_ingest_pipeline",
+    "set_contradiction_status",
     "update_commitment",
 ]

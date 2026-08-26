@@ -15,8 +15,11 @@ from apps.web.services.meetings import (
     delete_decision,
     get_meeting_detail,
     list_all_commitments,
+    list_contradictions,
+    list_decision_paths,
     list_projects,
     list_ready_meetings,
+    set_contradiction_status,
     update_commitment,
 )
 from mb_core.pipeline import PipelineOutput, run_pipeline
@@ -581,5 +584,120 @@ def test_list_all_commitments_groups_by_state(tmp_path, pipeline_output) -> None
         assert len(grouped["PENDING"]) == 0
         assert len(grouped["DONE"]) == 1
         assert grouped["DONE"][0].commitment.id == cid
+    finally:
+        close_database(conn)
+
+
+def test_contradiction_list_and_status_roundtrip(tmp_path, pipeline_output) -> None:
+    """list_contradictions facade + set_contradiction_status round-trip (project/status 过滤)."""
+    from mb_core.schemas import Contradiction
+    from mb_shared.ids import make_contradiction_id
+    from mb_storage.sqlite_repo import insert_contradiction as _insert_contradiction
+
+    conn = open_database(tmp_path)
+    try:
+        insert_meeting(conn, pipeline_output, project_id="proj1")
+        mid = pipeline_output.raw.meeting_id
+        compare_and_set_meeting_status(conn, mid, expected="ingested", desired="ready")
+        lock = threading.RLock()
+
+        contradiction = Contradiction(
+            id=make_contradiction_id(
+                "decision_reversal", mid + "#dec#00001", mid + "#dec#00002", mid
+            ),
+            type="decision_reversal",
+            severity="major",
+            status="open",
+            description="后来会议推翻了早先决策",
+            entity_kind_a="decision",
+            entity_id_a=mid + "#dec#00001",
+            entity_kind_b="decision",
+            entity_id_b=mid + "#dec#00002",
+            detected_meeting_id=mid,
+            evidence_chunk_id=pipeline_output.l2_chunks[0].chunk_id,
+            reasoning="测试判据",
+            confidence=0.8,
+        )
+        assert _insert_contradiction(conn, contradiction, project_id="proj1") is True
+
+        listed = list_contradictions(conn, lock=lock, project_id="proj1")
+        assert [c.id for c in listed] == [contradiction.id]
+        # 其他项目过滤为空
+        assert list_contradictions(conn, lock=lock, project_id="other") == []
+        # status 过滤
+        assert list_contradictions(conn, lock=lock, project_id="proj1", status="resolved") == []
+
+        assert (
+            set_contradiction_status(
+                conn, contradiction_id=contradiction.id, status="resolved", lock=lock
+            )
+            is True
+        )
+        listed = list_contradictions(conn, lock=lock, project_id="proj1")
+        assert listed[0].status == "resolved"
+        assert list_contradictions(conn, lock=lock, project_id="proj1", status="open") == []
+        # 不存在的 id -> False
+        assert (
+            set_contradiction_status(
+                conn, contradiction_id="ffffffffffffffff", status="resolved", lock=lock
+            )
+            is False
+        )
+    finally:
+        close_database(conn)
+
+
+def test_list_decision_paths_builds_reversal_chain(
+    tmp_path,
+    tiny_srt_multi: str,
+    tiny_srt_monologue: str,
+    pass1_fixture_factory,
+    pass2_fixture_factory,
+    pass4_fixture,
+    make_fake_llm,
+) -> None:
+    """list_decision_paths: 决策反转链 = [父, 子]; 孤立决策不列; 项目过滤生效."""
+    from mb_shared.ids import make_meeting_id, make_utterance_id
+    from mb_storage.sqlite_repo import set_decision_parent as _set_decision_parent
+
+    async def _make(raw_text: str, n_utter: int) -> PipelineOutput:
+        mid = make_meeting_id(raw_text.lstrip("﻿"))
+        uids = [make_utterance_id(mid, i) for i in range(1, n_utter + 1)]
+        fake = make_fake_llm(
+            structured_responses=[
+                pass1_fixture_factory(mid, n_utter),
+                pass2_fixture_factory(mid, uids),
+                pass4_fixture,
+            ]
+        )
+        return await run_pipeline(raw_text=raw_text, llm=fake)
+
+    conn = open_database(tmp_path)
+    try:
+        out_parent = asyncio.run(_make(tiny_srt_multi, 4))
+        out_child = asyncio.run(_make(tiny_srt_monologue, 4))
+        insert_meeting(conn, out_parent, project_id="proj1")
+        insert_meeting(conn, out_child, project_id="proj1")
+        compare_and_set_meeting_status(
+            conn, out_parent.raw.meeting_id, expected="ingested", desired="ready"
+        )
+        compare_and_set_meeting_status(
+            conn, out_child.raw.meeting_id, expected="ingested", desired="ready"
+        )
+
+        parent_id = get_decisions_by_meeting(conn, out_parent.raw.meeting_id)[0].id
+        child_id = get_decisions_by_meeting(conn, out_child.raw.meeting_id)[0].id
+
+        # 未建链 -> 无 parent -> 空
+        assert list_decision_paths(conn, lock=threading.RLock(), project_id="proj1") == []
+
+        assert _set_decision_parent(conn, child_id, parent_id) is True
+
+        paths = list_decision_paths(conn, lock=threading.RLock(), project_id="proj1")
+        assert len(paths) == 1
+        assert [d.id for d in paths[0]] == [parent_id, child_id]
+
+        # 其他项目 -> 空
+        assert list_decision_paths(conn, lock=threading.RLock(), project_id="other") == []
     finally:
         close_database(conn)
