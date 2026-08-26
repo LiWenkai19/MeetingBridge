@@ -953,6 +953,9 @@ seq 一律 5 位 zero-pad, 5-10 位十进制 (上限 99_999_999)。
 | 008 | Durable Storage Saga — 状态、补偿与崩溃语义 | Accepted |
 
 | 009 | Temporal semantics + SQLite migration (时态 taxonomy + schema v1->v2 + Pass1Result.meeting_date frozen-schema 变更授权) | Accepted |
+| 010 | 会议复制 + Composite PK 被取代 (copy scheme, Task 39) | Superseded |
+| 011 | 项目级总结 (基于摘要二次聚合 + 滚动更新) | Accepted |
+| 012 | 矛盾检测 (Pass3) 走增量配对 + 决策路径由检测器回填 + facts 表推迟到阶段 B | Accepted |
 
 ---
 

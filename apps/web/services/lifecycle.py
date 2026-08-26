@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import sqlite3
 
+from mb_retrieval.commitment_tracker import run_due_date_scan
 from mb_shared.config import Settings
 from mb_shared.embedding import SiliconFlowEmbedding
 from mb_storage.chroma_repo import ChromaRepo, close_chroma_repo, open_chroma_repo
@@ -60,6 +61,16 @@ def init_resources(settings: Settings) -> ResourceContext:
         except Exception as exc:
             reconcile_errors = 1
             _log.warning("startup reconcile failed error=%s", type(exc).__name__)
+
+        # ─── Due-date scan (ADR-009, 时间驱动 RULE trigger) ──────────
+        # 启动时扫一遍已过期的 PENDING 承诺 → UNKNOWN。demo 期无独立 cron 进程,
+        # 启动扫一次是零成本最小闭环; 失败吞掉 (log.warning), 不能让 due-date
+        # 扫描挡住应用启动。真正的定时调度 (每隔 N 小时) 留待产品化阶段。
+        try:
+            with lock:
+                run_due_date_scan(conn)
+        except Exception as exc:
+            _log.warning("startup due_date_scan failed error=%s", type(exc).__name__)
 
         stack.pop_all()
         return ResourceContext(

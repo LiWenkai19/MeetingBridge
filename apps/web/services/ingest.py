@@ -18,6 +18,7 @@ from mb_core.passes.project_summary import run_project_summary
 from mb_core.pipeline import PipelineOutput, run_pipeline
 from mb_llm.client import LLMClient
 from mb_retrieval.commitment_tracker import run_commitment_tracker
+from mb_retrieval.contradiction_detector import run_contradiction_detector
 from mb_shared.config import Settings
 from mb_shared.embedding import EmbeddingError, SiliconFlowEmbedding
 from mb_shared.ids import make_meeting_id
@@ -86,6 +87,7 @@ def run_ingest_pipeline(
     pipeline_runner: Callable[..., Awaitable[Any]] | None = None,
     tracker_runner: Callable[..., Awaitable[Any]] | None = None,
     project_summary_runner: Callable[..., Awaitable[Any]] | None = None,
+    contradiction_runner: Callable[..., Awaitable[Any]] | None = None,
     meeting_date_override: date | None = None,
     result_container: list[tuple[PersistMeetingResult | None, PipelineOutput | None]] | None = None,
 ) -> None:
@@ -307,6 +309,46 @@ def run_ingest_pipeline(
                         normalized_project_id,
                         type(exc).__name__,
                     )
+
+            # ─── Contradiction detector (ADR-012) ─────────────────────
+            # 新会议持久化 + tracker 后, 把新会议决策/承诺与项目内已有实体配对,
+            # LLM 检测矛盾 (decision_reversal / commitment_conflict), 幂等落 contradictions。
+            # 只在 created 时跑 (already_ready 幂等命中不重复检测)。失败不阻断 ingest
+            # (persist 已成功), 仅 log.warning。对称 tracker 注入。project_id=None 时全局配对。
+            if result.disposition == "created":
+                _emit(
+                    events,
+                    phase="contradiction",
+                    message="正在检测跨会议矛盾…",
+                    started_at=started_at,
+                )
+                detector = contradiction_runner or run_contradiction_detector
+                llm_c: LLMClient | None = (
+                    LLMClient(settings) if contradiction_runner is None else None
+                )
+
+                async def _detector_and_close() -> None:
+                    try:
+                        await detector(
+                            conn=conn,
+                            chunks=output.l2_chunks,
+                            meeting_id=result.meeting_id,
+                            llm=llm_c,
+                            project_id=normalized_project_id,
+                        )
+                    finally:
+                        if llm_c is not None:
+                            await llm_c.aclose()
+
+                try:
+                    asyncio.run(_detector_and_close())
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning(
+                        "web_ingest.contradiction_failed meeting_id=%s error=%s",
+                        result.meeting_id,
+                        type(exc).__name__,
+                    )
+
         message = "会议已持久化。" if result.disposition == "created" else "会议已存在，已复用。"
         _emit(
             events,

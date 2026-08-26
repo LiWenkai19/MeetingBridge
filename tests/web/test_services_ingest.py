@@ -78,7 +78,7 @@ def test_run_ingest_pipeline_happy_path(tmp_path, pipeline_output) -> None:
         phases = []
         while not events.empty():
             phases.append(events.get().phase)
-        assert phases == ["pipeline", "embedding", "persist", "tracker", "done"]
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "done"]
         result, output = result_container[0]
         assert result is not None
         assert output is pipeline_output
@@ -233,7 +233,7 @@ def test_run_ingest_pipeline_tracker_failure_does_not_block(tmp_path, pipeline_o
         while not events.empty():
             phases.append(events.get().phase)
         # tracker phase emitted, but done still follows (not error)
-        assert phases == ["pipeline", "embedding", "persist", "tracker", "done"]
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "done"]
         result, _ = result_container[0]
         assert result is not None  # ingest still succeeded
         assert get_meeting(conn, pipeline_output.raw.meeting_id).status == "ready"
@@ -326,6 +326,94 @@ def test_run_ingest_pipeline_preflight_skips_existing(tmp_path, pipeline_output)
         assert phases[0].phase == "done"
         assert "已存在" in phases[0].message
         assert result_container == [(None, None)]
+    finally:
+        close_chroma_repo(chroma)
+        close_database(conn)
+
+
+def test_run_ingest_pipeline_contradiction_called_and_passes_project_id(
+    tmp_path, pipeline_output
+) -> None:
+    """contradiction_runner 注入后 post-ingest 被调用, 收到 l2_chunks + meeting_id + project_id。"""
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+
+    async def runner(**kwargs):
+        return pipeline_output
+
+    async def noop(**kwargs):
+        pass
+
+    detector_calls: list[dict] = []
+
+    async def detector(**kwargs):
+        detector_calls.append(kwargs)
+
+    try:
+        run_ingest_pipeline(
+            "valid transcript",
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=queue.Queue(),
+            pipeline_runner=runner,
+            tracker_runner=noop,
+            project_summary_runner=noop,
+            contradiction_runner=detector,
+            project_id="  proj-2  ",  # whitespace to exercise normalize
+        )
+        assert len(detector_calls) == 1
+        call = detector_calls[0]
+        assert call["chunks"] == pipeline_output.l2_chunks
+        assert call["meeting_id"] == pipeline_output.raw.meeting_id
+        assert call["project_id"] == "proj-2"
+    finally:
+        close_chroma_repo(chroma)
+        close_database(conn)
+
+
+def test_run_ingest_pipeline_contradiction_failure_does_not_block(
+    tmp_path, pipeline_output
+) -> None:
+    """contradiction_runner 抛异常不阻断 ingest (persist 已成功, 仅 log.warning)。"""
+    conn = open_database(tmp_path)
+    chroma = open_chroma_repo(tmp_path)
+    events: queue.Queue[IngestProgress] = queue.Queue()
+    result_container: list[tuple[object | None, object | None]] = []
+
+    async def runner(**kwargs):
+        return pipeline_output
+
+    async def noop(**kwargs):
+        pass
+
+    async def failing_detector(**kwargs):
+        raise RuntimeError("detector exploded")
+
+    try:
+        run_ingest_pipeline(
+            "valid transcript",
+            conn=conn,
+            chroma=chroma,
+            emb=FakeEmbedding(),  # type: ignore[arg-type]
+            settings=SimpleNamespace(siliconflow_embed_model="test-v1"),  # type: ignore[arg-type]
+            lock=threading.RLock(),
+            events=events,
+            pipeline_runner=runner,
+            tracker_runner=noop,
+            contradiction_runner=failing_detector,
+            result_container=result_container,  # type: ignore[arg-type]
+        )
+        phases = []
+        while not events.empty():
+            phases.append(events.get().phase)
+        # contradiction phase emitted, but done still follows (not error)
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "done"]
+        result, _ = result_container[0]
+        assert result is not None  # ingest still succeeded
+        assert get_meeting(conn, pipeline_output.raw.meeting_id).status == "ready"
     finally:
         close_chroma_repo(chroma)
         close_database(conn)
