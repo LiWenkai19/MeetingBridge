@@ -190,6 +190,7 @@ ADRs live in `docs/adr/` and are the record of decisions the code diverged towar
 | 010 | Composite PK for meetings (meeting_pk) | **Superseded** (replaced by copy scheme, Task 39) |
 | 011 | Project-level summary (secondary aggregation + rolling update) | Accepted |
 | 012 | Contradiction detection (Pass3) incremental pairing + decision-path backfill | Accepted |
+| 013 | Temporal fact layer + rule-based factual/stance detection | Accepted |
 
 ## Current status (as of 2026-08-01)
 
