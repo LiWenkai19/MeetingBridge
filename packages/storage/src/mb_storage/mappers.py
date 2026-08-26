@@ -96,6 +96,7 @@ from typing import Any, Final, NamedTuple, TypedDict, get_args
 from mb_core.schemas import (
     Commitment,
     CommitmentState,
+    Contradiction,
     Decision,
     SpeakerInfo,
     StateTransition,
@@ -107,14 +108,17 @@ _log = logging.getLogger(__name__)
 __all__ = [
     "CommitmentRow",
     "CommitmentWithState",
+    "ContradictionRow",
     "DecisionRow",
     "StateTransitionRow",
     "StateTransitionWithId",
     "UtteranceRow",
     "commitment_to_row",
+    "contradiction_to_row",
     "decision_to_row",
     "dt_to_sql",
     "row_to_commitment",
+    "row_to_contradiction",
     "row_to_decision",
     "row_to_state_transition",
     "row_to_utterance",
@@ -561,3 +565,77 @@ def row_to_state_transition(
         confidence=_get(row, "confidence"),
     )
     return StateTransitionWithId(transition=transition, id=_get(row, "id"))
+
+
+# ─── Contradiction ↔ contradictions 行 ──────────────────────────
+#
+# 矛盾是「引用型」实体: 字段与 Pydantic 一一同名, 无 Commitment 那种
+# owner → owner_participant_id FK 反查。mapper 很薄, 只做 reasoning NULL → "" 反向
+# 补齐 (对齐 StateTransition), 以及 project_id 由 caller 传入 (DDL 有列但
+# Contradiction Pydantic 侧不承载 project_id —— 与 Commitment 不承载 meeting_id 同理)。
+
+
+class ContradictionRow(TypedDict):
+    """contradictions 表 INSERT 的 row shape (与 schema.py DDL 对齐)。"""
+
+    id: str
+    project_id: str | None
+    type: str
+    severity: str
+    status: str
+    description: str
+    entity_kind_a: str
+    entity_id_a: str | None
+    entity_kind_b: str
+    entity_id_b: str | None
+    detected_meeting_id: str
+    evidence_chunk_id: str | None
+    reasoning: str | None
+    confidence: float
+
+
+def contradiction_to_row(c: Contradiction, *, project_id: str | None) -> ContradictionRow:
+    """Contradiction → contradictions 行。无字段改名（DDL 与 schema 同名词）。
+
+    - `project_id`: 由 caller (检测器) 传入, 表示「矛盾在哪个项目语境下被检出」;
+      Pydantic Contradiction 不承载它 (对齐 Commitment 不承载 meeting_id)。
+    - `created_at` 不进 row: DDL DEFAULT 产生 (对齐 decisions/commitments 的 created_at)。
+    """
+    return {
+        "id": c.id,
+        "project_id": project_id,
+        "type": c.type,
+        "severity": c.severity,
+        "status": c.status,
+        "description": c.description,
+        "entity_kind_a": c.entity_kind_a,
+        "entity_id_a": c.entity_id_a,
+        "entity_kind_b": c.entity_kind_b,
+        "entity_id_b": c.entity_id_b,
+        "detected_meeting_id": c.detected_meeting_id,
+        "evidence_chunk_id": c.evidence_chunk_id,
+        "reasoning": c.reasoning,
+        "confidence": c.confidence,
+    }
+
+
+def row_to_contradiction(row: Mapping[str, Any] | sqlite3.Row) -> Contradiction:
+    """contradictions 行 → Contradiction。reasoning NULL → ""（对齐 StateTransition 反hydrate）。
+
+    created_at 是 DDL-only 元数据, 不进 Pydantic 对象。
+    """
+    return Contradiction(
+        id=_get(row, "id"),
+        type=_get(row, "type"),
+        severity=_get(row, "severity"),
+        status=_get(row, "status"),
+        description=_get(row, "description"),
+        entity_kind_a=_get(row, "entity_kind_a"),
+        entity_id_a=_get(row, "entity_id_a"),
+        entity_kind_b=_get(row, "entity_kind_b"),
+        entity_id_b=_get(row, "entity_id_b"),
+        detected_meeting_id=_get(row, "detected_meeting_id"),
+        evidence_chunk_id=_get(row, "evidence_chunk_id"),
+        reasoning=_get(row, "reasoning") or "",
+        confidence=_get(row, "confidence"),
+    )

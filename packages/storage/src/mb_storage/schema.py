@@ -193,6 +193,14 @@ _DECISION_TYPES: Final[tuple[str, ...]] = (
     "technical", "process", "resource", "product", "other",
 )
 _STATE_TRANSITION_TRIGGERS: Final[tuple[str, ...]] = ("RULE", "LLM", "MANUAL")
+# 矛盾检测 (ADR-012)。枚举 4 值一次写全, MVP 只产出前两个
+# (decision_reversal / commitment_conflict)。与 mb_core.schemas 的 Literal 一一对齐。
+_CONTRADICTION_TYPES: Final[tuple[str, ...]] = (
+    "factual_contradiction", "decision_reversal", "commitment_conflict", "stance_drift",
+)
+_CONTRADICTION_SEVERITIES: Final[tuple[str, ...]] = ("critical", "major", "minor")
+_CONTRADICTION_STATUSES: Final[tuple[str, ...]] = ("open", "resolved", "dismissed")
+_CONTRADICTION_ENTITY_KINDS: Final[tuple[str, ...]] = ("decision", "commitment", "fact")
 
 
 def _sql_in_clause(values: tuple[str, ...]) -> str:
@@ -334,6 +342,33 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
         reasoning               TEXT,
         FOREIGN KEY (commitment_id) REFERENCES commitments(id) ON DELETE CASCADE,
         FOREIGN KEY (evidence_meeting_id) REFERENCES meetings(id) ON DELETE SET NULL
+    )
+    """,
+    # 9. contradictions — 跨会议矛盾 (ADR-012, Pass3)。引用型实体:
+    # entity_id_a/b 是多态软引用 (decision 或 commitment, 由 entity_kind_* 承载指向),
+    # 故无 FK (对齐 state_transitions.evidence_chunk_id 无 FK 的理由)。
+    # detected_meeting_id → meetings CASCADE: 矛盾是「某次会议引入的」, 删会议跟着走。
+    # project_id → projects SET NULL: 矛盾保留, 仅脱离项目 (对齐 meetings.project_id)。
+    # evidence_chunk_id 无 FK: chunk 存 Chroma 不在 SQLite。
+    f"""
+    CREATE TABLE IF NOT EXISTS contradictions (
+        id                    TEXT PRIMARY KEY,
+        project_id            TEXT,
+        type                  TEXT NOT NULL CHECK (type {_sql_in_clause(_CONTRADICTION_TYPES)}),
+        severity              TEXT NOT NULL CHECK (severity {_sql_in_clause(_CONTRADICTION_SEVERITIES)}),
+        status                TEXT NOT NULL CHECK (status {_sql_in_clause(_CONTRADICTION_STATUSES)}),
+        description           TEXT NOT NULL,
+        entity_kind_a         TEXT NOT NULL CHECK (entity_kind_a {_sql_in_clause(_CONTRADICTION_ENTITY_KINDS)}),
+        entity_id_a           TEXT,
+        entity_kind_b         TEXT NOT NULL CHECK (entity_kind_b {_sql_in_clause(_CONTRADICTION_ENTITY_KINDS)}),
+        entity_id_b           TEXT,
+        detected_meeting_id   TEXT NOT NULL,
+        evidence_chunk_id     TEXT,
+        reasoning             TEXT,
+        confidence            REAL NOT NULL,
+        created_at            TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
+        FOREIGN KEY (detected_meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
     )
     """,
 )

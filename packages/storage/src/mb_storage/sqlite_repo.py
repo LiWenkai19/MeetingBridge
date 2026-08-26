@@ -121,6 +121,8 @@ from mb_core.schemas import (
     Commitment,
     CommitmentDraft,
     CommitmentState,
+    Contradiction,
+    ContradictionStatus,
     Decision,
     StateTransition,
     Utterance,
@@ -131,9 +133,11 @@ from mb_storage.mappers import (
     CommitmentWithState,
     StateTransitionWithId,
     commitment_to_row,
+    contradiction_to_row,
     decision_to_row,
     dt_to_sql,
     row_to_commitment,
+    row_to_contradiction,
     row_to_decision,
     row_to_state_transition,
     row_to_utterance,
@@ -189,10 +193,15 @@ __all__ = [
     "get_decisions_by_meeting",
     "get_meeting",
     "get_utterances_by_meeting",
+    "insert_contradiction",
     "insert_meeting",
+    "list_contradictions",
+    "list_decisions_by_project",
     "list_meetings",
     "search_utterances",
     "seq_from_utterance_id",
+    "set_contradiction_status",
+    "set_decision_parent",
 ]
 
 
@@ -1440,6 +1449,146 @@ def list_commitments(
     )
     rows = _execute_rows(conn, sql, tuple(params))
     return [row_to_commitment(row) for row in rows]
+
+
+# ─── Step 2 (ADR-012): 矛盾检测仓库函数 ─────────────────────────
+
+
+def insert_contradiction(
+    conn: sqlite3.Connection,
+    contradiction: Contradiction,
+    *,
+    project_id: str | None = None,
+) -> bool:
+    """INSERT OR IGNORE 一条矛盾。返回 True=新插入，False=已存在（幂等去重）。
+
+    - 幂等: contradiction.id 由 blake3 确定性生成 (make_contradiction_id), 同内容重跑
+      得到同 id; INSERT OR IGNORE 靠 id PRIMARY KEY 兜住重复。
+    - 显式事务 + commit (独立写入口, 不 commit 会遗留未提交事务阻塞下一个
+      insert_meeting 的 BEGIN, 见 upsert_project_summary 的同样注释)。
+    """
+    row = contradiction_to_row(contradiction, project_id=project_id)
+    conn.execute("BEGIN")
+    try:
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO contradictions "
+            "(id, project_id, type, severity, status, description, "
+            " entity_kind_a, entity_id_a, entity_kind_b, entity_id_b, "
+            " detected_meeting_id, evidence_chunk_id, reasoning, confidence) "
+            "VALUES (:id, :project_id, :type, :severity, :status, :description, "
+            " :entity_kind_a, :entity_id_a, :entity_kind_b, :entity_id_b, "
+            " :detected_meeting_id, :evidence_chunk_id, :reasoning, :confidence)",
+            row,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return cur.rowcount == 1
+
+
+def list_contradictions(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+    status: ContradictionStatus | None = None,
+) -> list[Contradiction]:
+    """列矛盾。project_id=None 不过滤；status=None 不过滤。按 severity + created_at 排序。
+
+    只 JOIN meetings 过滤 status='ready' (与 get_decisions_by_meeting 一致) —— 非 ready
+    会议引入的矛盾不展示 (业务不可见)。severity 排序 critical > major > minor。
+    """
+    params: list[object] = []
+    predicates: list[str] = ["m.status = 'ready'"]
+    if project_id is not None:
+        predicates.append("c.project_id = ?")
+        params.append(project_id)
+    if status is not None:
+        predicates.append("c.status = ?")
+        params.append(status)
+    sql = (
+        "SELECT c.* FROM contradictions AS c "
+        "JOIN meetings AS m ON m.id = c.detected_meeting_id "
+        "WHERE " + " AND ".join(predicates) + " "
+        "ORDER BY "
+        "CASE c.severity WHEN 'critical' THEN 0 WHEN 'major' THEN 1 ELSE 2 END ASC, "
+        "c.created_at ASC, c.id ASC"
+    )
+    rows = _execute_rows(conn, sql, tuple(params))
+    return [row_to_contradiction(row) for row in rows]
+
+
+def set_contradiction_status(
+    conn: sqlite3.Connection,
+    contradiction_id: str,
+    status: ContradictionStatus,
+) -> bool:
+    """人工把矛盾标记为 resolved/dismissed (MANUAL 语义, 对齐 complete_commitment)。
+
+    返回 True=更新了, False=矛盾不存在。显式事务 + commit (独立写入口)。
+    """
+    conn.execute("BEGIN")
+    try:
+        cur = conn.execute(
+            "UPDATE contradictions SET status = ? WHERE id = ?",
+            (status, contradiction_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return cur.rowcount == 1
+
+
+def list_decisions_by_project(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+) -> list[Decision]:
+    """跨会议列决策 (镜像 list_commitments 的 JOIN 写法, 只 ready 会议)。
+
+    若无 project_id, 列出全部 ready 决策。检测器用它把「新会议决策」和「项目内已有
+    决策」配对, 目前仓库只有 get_decisions_by_meeting (单会议), 无跨会议决策列表。
+    """
+    params: list[object] = []
+    predicates: list[str] = ["m.status = 'ready'"]
+    if project_id is not None:
+        predicates.append("m.project_id = ?")
+        params.append(project_id)
+    sql = (
+        "SELECT d.* FROM decisions AS d "
+        "JOIN meetings AS m ON m.id = d.meeting_id "
+        "WHERE " + " AND ".join(predicates) + " "
+        "ORDER BY d.created_at ASC, d.id ASC"
+    )
+    rows = _execute_rows(conn, sql, tuple(params))
+    return [row_to_decision(row) for row in rows]
+
+
+def set_decision_parent(
+    conn: sqlite3.Connection,
+    decision_id: str,
+    parent_decision_id: str,
+) -> bool:
+    """把 decision_id 的 parent_decision_id 设为 parent (决策路径链接, LLM 侧副作用)。
+
+    矛盾检测器是唯一「知道两条决策有关系」的组件 (decision_reversal: 新决策推翻旧
+    决策), 由它调用本函数把新决策的 parent 指向被推翻的旧决策, 决策路径才有数据。
+
+    返回 True=更新了, False=decision_id 不存在。显式事务 + commit (独立写入口)。
+    DDL CHECK 防 self-loop (parent == id 会 raise IntegrityError 并 rollback)。
+    """
+    conn.execute("BEGIN")
+    try:
+        cur = conn.execute(
+            "UPDATE decisions SET parent_decision_id = ? WHERE id = ?",
+            (parent_decision_id, decision_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return cur.rowcount == 1
 
 
 def append_state_transition(
