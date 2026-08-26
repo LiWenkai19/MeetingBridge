@@ -41,11 +41,19 @@ def test_init_resources_and_close_are_exception_safe(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(lifecycle, "close_database", lambda obj: closed.append("sqlite"))
     monkeypatch.setattr(lifecycle, "close_chroma_repo", lambda obj: closed.append("chroma"))
 
+    due_scan_calls: list[object] = []
+    monkeypatch.setattr(
+        lifecycle,
+        "run_due_date_scan",
+        lambda conn: due_scan_calls.append(conn),
+    )
+
     settings = SimpleNamespace(data_root="D:/test")
     ctx = lifecycle.init_resources(settings)  # type: ignore[arg-type]
     assert ctx.conn is conn
     assert ctx.chroma is chroma
     assert ctx.startup_reconcile_errors == 0
+    assert due_scan_calls == [conn]
     lifecycle.close_resources(ctx)
     assert ctx.emb.closed is True
     assert closed == ["chroma", "sqlite"]
