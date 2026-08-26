@@ -7,6 +7,7 @@ import threading
 from datetime import datetime
 from typing import TYPE_CHECKING
 
+from mb_core.schemas import Contradiction, ContradictionStatus, Decision
 
 from mb_storage.sqlite_repo import (
     MeetingRecord,
@@ -19,14 +20,18 @@ from mb_storage.sqlite_repo import (
     delete_commitment as _delete_commitment,
     delete_decision as _delete_decision,
     get_commitments_by_meeting,
+    get_decision_ancestors as _get_decision_ancestors,
     get_decisions_by_meeting,
     get_meeting,
     get_project_summary as _get_project_summary,
     get_utterances_by_meeting,
     list_commitments as _list_commitments,
+    list_contradictions as _list_contradictions,
+    list_decisions_by_project as _list_decisions_by_project,
     list_meetings as _list_meetings,
     list_project_timeline as _list_project_timeline,
     list_projects as _list_projects,
+    set_contradiction_status as _set_contradiction_status,
     update_commitment as _update_commitment,
 )
 
@@ -234,3 +239,59 @@ def list_project_timeline(
     """聚合项目关键事件 (会议/决策/状态变化), 按 time DESC, 供时间线视图。"""
     with lock:
         return _list_project_timeline(conn, project_id, limit=limit)
+
+
+def list_contradictions(
+    conn: sqlite3.Connection,
+    *,
+    lock: threading.RLock,
+    project_id: str | None = None,
+    status: ContradictionStatus | None = None,
+) -> list[Contradiction]:
+    """列跨会议矛盾 (project_id=None / status=None 均不过滤), 供第 7 页矛盾列表。"""
+    with lock:
+        return _list_contradictions(conn, project_id=project_id, status=status)
+
+
+def list_decision_paths(
+    conn: sqlite3.Connection,
+    *,
+    lock: threading.RLock,
+    project_id: str | None = None,
+) -> list[list[Decision]]:
+    """列出所有决策反转链 (父在前 → 子在后), 供第 7 页决策路径渲染。
+
+    只列「有 parent_decision_id 且不是别人父」的叶子决策 (避免一条链的多段子链重复
+    出现), 每条链用 `get_decision_ancestors` 递归取完整祖先 (最近父在前), 反转成
+    最老祖先在前, 末位拼上叶子自身。无 parent 的孤立决策不列。
+    """
+    with lock:
+        decisions = _list_decisions_by_project(conn, project_id=project_id)
+        parent_ids = {
+            d.parent_decision_id
+            for d in decisions
+            if d.parent_decision_id is not None
+        }
+        paths: list[list[Decision]] = []
+        for d in decisions:
+            if d.parent_decision_id is None:
+                continue  # 孤立决策 (无 parent) 不列
+            if d.id in parent_ids:
+                continue  # 是别人的父 -> 让叶子代表整条链, 避免重复子链
+            ancestors = _get_decision_ancestors(conn, d.id)  # 最近父在前
+            chain = [a.decision for a in reversed(ancestors)]
+            chain.append(d)
+            paths.append(chain)
+        return paths
+
+
+def set_contradiction_status(
+    conn: sqlite3.Connection,
+    *,
+    contradiction_id: str,
+    status: ContradictionStatus,
+    lock: threading.RLock,
+) -> bool:
+    """人工把矛盾标记为 resolved/dismissed (MANUAL 语义, 对齐 complete_commitment)。"""
+    with lock:
+        return _set_contradiction_status(conn, contradiction_id, status)

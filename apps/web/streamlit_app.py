@@ -70,6 +70,7 @@ def _main() -> None:
         st.Page(str(pages_dir / "3_meeting_detail.py"), title="会议详情", icon="📄", visibility="hidden"),
         st.Page(str(pages_dir / "4_qa.py"), title="问答", icon="💬"),
         st.Page(str(pages_dir / "5_kanban.py"), title="承诺看板", icon="📌"),
+        st.Page(str(pages_dir / "7_contradictions.py"), title="矛盾与决策路径", icon="🔀"),
     ]
     selected = st.navigation(nav_pages, position="sidebar")
     selected.run()
