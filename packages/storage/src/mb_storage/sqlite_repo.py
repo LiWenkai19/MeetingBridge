@@ -124,6 +124,7 @@ from mb_core.schemas import (
     Contradiction,
     ContradictionStatus,
     Decision,
+    Fact,
     StateTransition,
     Utterance,
 )
@@ -136,9 +137,11 @@ from mb_storage.mappers import (
     contradiction_to_row,
     decision_to_row,
     dt_to_sql,
+    fact_to_row,
     row_to_commitment,
     row_to_contradiction,
     row_to_decision,
+    row_to_fact,
     row_to_state_transition,
     row_to_utterance,
     sql_to_dt,
@@ -186,6 +189,7 @@ __all__ = [
     "MeetingIngestStatus",
     "MeetingRecord",
     "UtteranceSearchHit",
+    "close_fact",
     "compare_and_set_meeting_status",
     "create_project",
     "get_commitments_by_meeting",
@@ -194,9 +198,11 @@ __all__ = [
     "get_meeting",
     "get_utterances_by_meeting",
     "insert_contradiction",
+    "insert_fact",
     "insert_meeting",
     "list_contradictions",
     "list_decisions_by_project",
+    "list_facts",
     "list_meetings",
     "search_utterances",
     "seq_from_utterance_id",
@@ -1566,6 +1572,82 @@ def list_decisions_by_project(
     )
     rows = _execute_rows(conn, sql, tuple(params))
     return [row_to_decision(row) for row in rows]
+
+
+# ─── Step 2 (ADR-013): 时序事实仓库函数 ─────────────────────────
+
+
+def insert_fact(conn: sqlite3.Connection, fact: Fact) -> bool:
+    """INSERT OR IGNORE 一条事实。返回 True=新插入, False=已存在 (幂等去重)。
+
+    幂等: fact.id 由 blake3 确定性生成 (make_fact_id), 同会议重跑同内容得到同 id,
+    `INSERT OR IGNORE` 命中主键时静默跳过 (对齐 ADR-013 D6 的幂等契约)。
+
+    显式事务 + commit (独立写入口, 不 commit 会遗留未提交事务阻塞下一个 BEGIN,
+    见 insert_contradiction 的同样注释)。
+    """
+    row = fact_to_row(fact)
+    try:
+        conn.execute("BEGIN")
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO facts "
+            "(id, entity, attribute, value, valid_from, valid_to, "
+            " source_meeting_id, quote, confidence) "
+            "VALUES (:id, :entity, :attribute, :value, :valid_from, :valid_to, "
+            " :source_meeting_id, :quote, :confidence)",
+            row,
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return cur.rowcount == 1
+
+
+def list_facts(
+    conn: sqlite3.Connection,
+    *,
+    project_id: str | None = None,
+    active_only: bool = False,
+) -> list[Fact]:
+    """列事实。project_id=None 不过滤; active_only=True 只列 valid_to IS NULL (仍在生效)。
+
+    项目过滤靠 JOIN meetings (facts 表无 project_id 列, ADR-013 D7), 只 ready 会议
+    (与 list_decisions_by_project 一致)。
+    """
+    params: list[object] = []
+    predicates: list[str] = ["m.status = 'ready'"]
+    if project_id is not None:
+        predicates.append("m.project_id = ?")
+        params.append(project_id)
+    if active_only:
+        predicates.append("f.valid_to IS NULL")
+    sql = (
+        "SELECT f.* FROM facts AS f "
+        "JOIN meetings AS m ON m.id = f.source_meeting_id "
+        "WHERE " + " AND ".join(predicates) + " "
+        "ORDER BY f.created_at ASC, f.id ASC"
+    )
+    rows = _execute_rows(conn, sql, tuple(params))
+    return [row_to_fact(row) for row in rows]
+
+
+def close_fact(conn: sqlite3.Connection, fact_id: str, *, valid_to: date) -> bool:
+    """把事实 valid_to 置为后续会议日期 (作废而非删除, 保留审计)。
+
+    返回 True=更新成功, False=不存在。显式事务 + commit (独立写入口)。
+    """
+    try:
+        conn.execute("BEGIN")
+        cur = conn.execute(
+            "UPDATE facts SET valid_to = ? WHERE id = ?",
+            (valid_to.isoformat(), fact_id),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    return cur.rowcount == 1
 
 
 def set_decision_parent(

@@ -90,7 +90,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Final, NamedTuple, TypedDict, get_args
 
 from mb_core.schemas import (
@@ -98,6 +98,7 @@ from mb_core.schemas import (
     CommitmentState,
     Contradiction,
     Decision,
+    Fact,
     SpeakerInfo,
     StateTransition,
     Utterance,
@@ -110,6 +111,7 @@ __all__ = [
     "CommitmentWithState",
     "ContradictionRow",
     "DecisionRow",
+    "FactRow",
     "StateTransitionRow",
     "StateTransitionWithId",
     "UtteranceRow",
@@ -117,9 +119,11 @@ __all__ = [
     "contradiction_to_row",
     "decision_to_row",
     "dt_to_sql",
+    "fact_to_row",
     "row_to_commitment",
     "row_to_contradiction",
     "row_to_decision",
+    "row_to_fact",
     "row_to_state_transition",
     "row_to_utterance",
     "sql_to_dt",
@@ -637,5 +641,63 @@ def row_to_contradiction(row: Mapping[str, Any] | sqlite3.Row) -> Contradiction:
         detected_meeting_id=_get(row, "detected_meeting_id"),
         evidence_chunk_id=_get(row, "evidence_chunk_id"),
         reasoning=_get(row, "reasoning") or "",
+        confidence=_get(row, "confidence"),
+    )
+
+
+# ─── Fact ↔ facts 行 ───────────────────────────────────────────
+#
+# 时序事实层 (ADR-013, Step 2)。facts 表无枚举 CHECK (entity/attribute/value 自由文本)、
+# 无 project_id 列, 故本 mapper 比 contradiction 更薄 —— 只做 date↔ISO TEXT 转换
+# (valid_from/valid_to 复用 meetings.meeting_date 的同一约定: date.isoformat() /
+# date.fromisoformat(), 见 sqlite_repo._insert_meeting_row)。id/source_meeting_id 由
+# caller (extractor) 填, 无 FK 反查。
+
+
+class FactRow(TypedDict):
+    """facts 表 INSERT/SELECT 的 row shape (与 schema.py DDL 对齐)。"""
+
+    id: str
+    entity: str
+    attribute: str
+    value: str
+    valid_from: str | None   # ISO date TEXT; None 保持 None
+    valid_to: str | None
+    source_meeting_id: str
+    quote: str
+    confidence: float
+
+
+def fact_to_row(f: Fact) -> FactRow:
+    """Fact → facts 行。valid_from/valid_to date → ISO TEXT (复用 meetings.meeting_date 约定)。
+
+    created_at 不进 row: DDL DEFAULT 产生 (对齐 decisions/commitments 的 created_at)。
+    """
+    return {
+        "id": f.id,
+        "entity": f.entity,
+        "attribute": f.attribute,
+        "value": f.value,
+        "valid_from": f.valid_from.isoformat() if f.valid_from is not None else None,
+        "valid_to": f.valid_to.isoformat() if f.valid_to is not None else None,
+        "source_meeting_id": f.source_meeting_id,
+        "quote": f.quote,
+        "confidence": f.confidence,
+    }
+
+
+def row_to_fact(row: Mapping[str, Any] | sqlite3.Row) -> Fact:
+    """facts 行 → Fact。valid_from/valid_to ISO TEXT → date (NULL → None)。"""
+    valid_from = _get(row, "valid_from")
+    valid_to = _get(row, "valid_to")
+    return Fact(
+        id=_get(row, "id"),
+        entity=_get(row, "entity"),
+        attribute=_get(row, "attribute"),
+        value=_get(row, "value"),
+        valid_from=date.fromisoformat(valid_from) if valid_from else None,
+        valid_to=date.fromisoformat(valid_to) if valid_to else None,
+        source_meeting_id=_get(row, "source_meeting_id"),
+        quote=_get(row, "quote"),
         confidence=_get(row, "confidence"),
     )
