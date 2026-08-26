@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-08-20 (PR #8 合并: 会议删除/delete_meeting_any + 导入页新建项目落库 + 会议名称兜底; 145 tests, ruff+mypy 双绿)
+- **最后更新**: 2026-08-26 (阶段 A 矛盾检测 Step 0-6: ADR-012 + Contradiction schema/storage/detector + ingest/due-date 接线 + 决策路径可视化; 163 tests, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -883,6 +883,46 @@ AST 强制); services 聚合 pipeline/embedding/saga/query/tracker/recovery。
   `4_qa` (chat 风格跨会议 QA, sidebar project filter, 引用 popover, 调试 expander) /
   `5_kanban` (4 列看板 PENDING/DONE/MODIFIED/UNKNOWN + metric 行, sidebar project filter)
 
+### 3.24 矛盾检测 + 决策路径 (Step 1-6, ADR-012)
+
+```python
+from mb_retrieval.contradiction_detector import run_contradiction_detector
+
+# 新会议导入后, 把新会议决策/承诺与项目内已有实体配对, LLM 判定矛盾
+contradictions = await run_contradiction_detector(conn, chunks, meeting_id, llm, project_id=pid)
+```
+
+跨会议一致性分析 (竞品调研里「矛盾检测 / 决策路径」差异化卖点)。**增量配对** (非 prompt
+规格书里的一次性全量分析, ADR-012 §1): 只把「新会议实体」与「项目内已有实体」配对,
+镜像 `run_commitment_tracker`。
+
+- **schema (Step 1)**: `mb_core.schemas` 加 `Contradiction` / `ContradictionDraft` + 5 别名
+  (`ContradictionType` 4 值 / `ContradictionSeverity` / `ContradictionStatus` /
+  `ContradictionEntityKind` / `ContradictionId`)。MVP 只产出 `decision_reversal` +
+  `commitment_conflict`; `factual_contradiction` / `stance_drift` 留阶段 B (时序事实层),
+  枚举 4 值一次写全避免后续迁移。`mb_shared.ids` 加 `make_contradiction_id`
+  (blake3(type+a+b+detected_meeting_id)[:16], 幂等去重键, 不含 severity)。
+- **storage (Step 2)**: `contradictions` 第 9 张表 (4 组 CHECK 枚举 + FK: detected_meeting_id
+  →meetings CASCADE / project_id→projects SET NULL / entity_id_a/b + evidence_chunk_id
+  软引用无 FK)。mapper 薄透传 (reasoning NULL→"")。5 个 repo 函数: `insert_contradiction`
+  (`ON CONFLICT(id) DO NOTHING` 只针对 id 幂等, **不吞 FK/CHECK 违反**)、
+  `list_contradictions` / `set_contradiction_status` / `list_decisions_by_project` /
+  `set_decision_parent` (DDL CHECK 防 self-loop)。
+- **detector (Step 3)**: `run_contradiction_detector` —— 读已有实体 (**排除新会议自己的
+  实体**, id 前缀 == meeting_id) × 新会议实体 → prompt (含 JSON, ADR-005) → LLM
+  structured → 幻觉护栏 (entity_id 按 kind 校验存在性 / evidence_chunk_id 真实性 /
+  MVP 范围 / type↔kind 一致) → 幂等落库。`decision_reversal` 副作用 `set_decision_parent`
+  (UPDATE 幂等, **不管 inserted 与否都执行** 自愈瞬时失败父链; 同次检测内多反转覆盖
+  log.warning)。`project_id=None` 早退 (矛盾检测是「项目内」语义)。
+- **接线 (Step 4)**: ingest created 后调 detector (`contradiction_runner` 注入, 失败
+  不阻断); lifecycle 启动调 `run_due_date_scan` (超期 PENDING→UNKNOWN, 失败吞掉)。
+- **可视化 (Step 5)**: `apps.web.services.meetings` 加 `list_contradictions` /
+  `list_decision_paths` / `set_contradiction_status` facade; 新建 `7_contradictions.py`
+  页 (矛盾列表 + 决策路径两 tab, 只 import apps.web.services)。
+
+**已知限制**: `copy_meeting_to_project` 不复制跨会议矛盾 (副本无矛盾/决策路径);
+existing 实体列表无上限 (大项目超 context 静默 no-op, 待加 cap)。
+
 ---
 
 ## 4. 关键契约
@@ -1079,7 +1119,9 @@ asyncio.run(main())
 | 37 | 综合分析闭环: ingest service 挂 CommitmentTracker (`persist_meeting` created 后 `asyncio.run(run_commitment_tracker)` 配对同项目 open commitments vs 新会议 L2 chunks; 对称 `pipeline_runner` 加 `tracker_runner` 注入, 默认新建独立 LLMClient+aclose, 注入时零真实 API; `already_ready` 不重复跑; tracker 失败 `_log.warning` 不阻断 ingest) + 2_meeting_list/5_kanban 加 sidebar project filter (复用 4_qa inline 模式, service 已支持 project_id) | apps/web/services/ingest.py + pages/{2_meeting_list,5_kanban}.py + tests/web/test_services_ingest.py | 1 |
 | 38 | 项目可见性: `list_projects` (sqlite_repo, LEFT JOIN meetings COUNT ready, 空项目也返回, created_at DESC) + `ProjectRecord` dataclass + service facade + 1_ingest selectbox (选已有/新建/不归属, 杜绝拼错 project_id 静默建新项目) + 2_meeting_list 顶部项目概览区卡片 grid (点击联动 sidebar selectbox) | packages/storage/src/mb_storage/sqlite_repo.py + apps/web/services/{meetings,__init__}.py + pages/{1_ingest,2_meeting_list}.py + tests/web/test_services_meetings.py | 1 |
 
-**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix; 145 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免)**。
+| 阶段 A | 矛盾检测 + 决策路径 (Step 0-6, ADR-012): Contradiction/ContradictionDraft + 5 别名 (schemas) + make_contradiction_id (ids); contradictions 第 9 张表 + mapper + 5 repo 函数 (storage); run_contradiction_detector 增量配对 + 幻觉护栏 + 幂等 + decision_reversal 副作用 (retrieval); ingest 接线 + due-date 启动接线; 7_contradictions 页 + 3 facade (web) | schemas.py + ids.py + schema.py + mappers.py + sqlite_repo.py + contradiction_detector.py + ingest.py + lifecycle.py + meetings.py + 7_contradictions.py + tests/{storage,retrieval,web} 3 测试 + docs/adr/012 | 2 (双 agent 对抗审查; 修 3 major + 3 minor/nit) |
+
+**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix + 阶段 A 矛盾检测 (Step 0-6); 163 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺; 矛盾检测/决策路径闭环。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免); 矛盾检测 Step 0-6 走双 agent 对抗审查**。
 
 ### 6.3 W1 收官验证
 
@@ -1470,3 +1512,20 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   tests/web/test_services_meetings.py (新 5 用例) + docs/adr/011。
   **117 tests pass (新 5), ruff 0, mypy 0 (48 files)。** 项目级总结闭环。
 | 011 | 项目级总结 (基于摘要二次聚合 + 滚动更新) | Accepted |
+- 2026-08-26 · **阶段 A 矛盾检测 + 决策路径 (Step 0-6, ADR-012)**:
+  产品定位: 竞品调研确认「跨会议矛盾检测/决策路径」是开源空白, 落地 Pass3 能力。
+  (1) Step 0: ADR-012 (增量配对非一次性全量 + MVP 2 类 + facts 推迟阶段 B)。
+  (2) Step 1: schemas 加 Contradiction/ContradictionDraft + 5 别名; ids 加 make_contradiction_id。
+  (3) Step 2: contradictions 第 9 张表 + mapper + 5 repo 函数 (ON CONFLICT(id) 幂等)。
+  (4) Step 3: run_contradiction_detector 增量配对 + 幻觉护栏 + 幂等 + decision_reversal 副作用。
+  (5) Step 4: ingest 接线 (contradiction_runner 注入) + lifecycle 启动 run_due_date_scan。
+  (6) Step 5: meetings facade + 7_contradictions 页 (矛盾列表 + 决策路径)。
+  (7) Step 6: 补 test_contradictions.py (storage) + 双 agent 对抗审查。
+  审查发现并修复 (3 major + 3 minor/nit):
+  - INSERT OR IGNORE → ON CONFLICT(id) DO NOTHING (不吞 FK/CHECK 违反)
+  - set_decision_parent 解耦插入 (幂等自愈父链) + 同次覆盖 log.warning
+  - project_id=None 早退 (项目内语义); _fmt_decision/_fmt_commitment 补字段
+  - BEGIN 移 try 对齐现有写入口; schema.py 头注释更新表/CHECK/SET NULL 数
+  已知限制: copy_meeting_to_project 不复制矛盾; existing 实体列表无上限 (待加 cap)。
+  落地: git log Step 0/3/4.1/4.2 (13a9b4b) + PR #13 Step 5 合并 (bc6ad30)。
+  **163 tests pass (新 18), ruff 0, mypy 0。** 矛盾检测/决策路径闭环。

@@ -1460,24 +1460,27 @@ def insert_contradiction(
     *,
     project_id: str | None = None,
 ) -> bool:
-    """INSERT OR IGNORE 一条矛盾。返回 True=新插入，False=已存在（幂等去重）。
+    """幂等插入一条矛盾。返回 True=新插入，False=id 已存在（幂等去重）。
 
     - 幂等: contradiction.id 由 blake3 确定性生成 (make_contradiction_id), 同内容重跑
-      得到同 id; INSERT OR IGNORE 靠 id PRIMARY KEY 兜住重复。
+      得到同 id; `ON CONFLICT(id) DO NOTHING` 只针对 id 主键去重。
+      **不用 INSERT OR IGNORE**: 那会连 FK/CHECK/NOT NULL 违反也静默吞掉, 掩盖
+      detected_meeting_id/project_id 指向不存在行的数据 bug。
     - 显式事务 + commit (独立写入口, 不 commit 会遗留未提交事务阻塞下一个
       insert_meeting 的 BEGIN, 见 upsert_project_summary 的同样注释)。
     """
     row = contradiction_to_row(contradiction, project_id=project_id)
-    conn.execute("BEGIN")
     try:
+        conn.execute("BEGIN")
         cur = conn.execute(
-            "INSERT OR IGNORE INTO contradictions "
+            "INSERT INTO contradictions "
             "(id, project_id, type, severity, status, description, "
             " entity_kind_a, entity_id_a, entity_kind_b, entity_id_b, "
             " detected_meeting_id, evidence_chunk_id, reasoning, confidence) "
             "VALUES (:id, :project_id, :type, :severity, :status, :description, "
             " :entity_kind_a, :entity_id_a, :entity_kind_b, :entity_id_b, "
-            " :detected_meeting_id, :evidence_chunk_id, :reasoning, :confidence)",
+            " :detected_meeting_id, :evidence_chunk_id, :reasoning, :confidence) "
+            "ON CONFLICT(id) DO NOTHING",
             row,
         )
         conn.commit()
@@ -1527,8 +1530,8 @@ def set_contradiction_status(
 
     返回 True=更新了, False=矛盾不存在。显式事务 + commit (独立写入口)。
     """
-    conn.execute("BEGIN")
     try:
+        conn.execute("BEGIN")
         cur = conn.execute(
             "UPDATE contradictions SET status = ? WHERE id = ?",
             (status, contradiction_id),
@@ -1578,8 +1581,8 @@ def set_decision_parent(
     返回 True=更新了, False=decision_id 不存在。显式事务 + commit (独立写入口)。
     DDL CHECK 防 self-loop (parent == id 会 raise IntegrityError 并 rollback)。
     """
-    conn.execute("BEGIN")
     try:
+        conn.execute("BEGIN")
         cur = conn.execute(
             "UPDATE decisions SET parent_decision_id = ? WHERE id = ?",
             (parent_decision_id, decision_id),

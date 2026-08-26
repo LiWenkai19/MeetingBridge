@@ -95,7 +95,12 @@ _DETECTOR_PROMPT_TEMPLATE = textwrap.dedent(
 
 
 def _fmt_decision(d: Decision) -> str:
-    return f"- decision_id: {d.id}\n  statement: {d.statement}"
+    return (
+        f"- decision_id: {d.id}\n"
+        f"  statement: {d.statement}\n"
+        f"  decision_type: {d.decision_type}\n"
+        f"  made_by: {', '.join(d.made_by)}"
+    )
 
 
 def _fmt_commitment(c: Commitment) -> str:
@@ -106,6 +111,8 @@ def _fmt_commitment(c: Commitment) -> str:
     ]
     if c.deadline:
         lines.append(f"  deadline: {c.deadline.isoformat()}")
+    if c.deadline_expression:
+        lines.append(f"  deadline_expression: {c.deadline_expression}")
     return "\n".join(lines)
 
 
@@ -180,6 +187,12 @@ async def run_contradiction_detector(
     幂等: contradiction.id 由 make_contradiction_id 确定性生成, insert_contradiction
     走 INSERT OR IGNORE, 同内容重跑得到同 id、不重复落库。
     """
+    # 0. 矛盾检测是「项目内」语义 (ADR-012 §1: 与「项目内已有决策/承诺」配对)。
+    #    无 project_id 时没有项目范围, 全局配对会把无关项目的实体误判为矛盾, 故早退。
+    if project_id is None:
+        _log.info("contradiction_detector.no_project meeting_id=%s", meeting_id)
+        return []
+
     # 1. 读已有实体 (项目内, 跨会议) + 新会议实体
     # **排除新会议自己的实体** (id 前缀 = meeting_id): 否则新会议决策/承诺会与"自己"
     # 配对, 产生虚假 self-contradiction。已有 = 项目内早于新会议的其他会议实体。
@@ -240,6 +253,8 @@ async def run_contradiction_detector(
     new_commitment_ids = {c.id for c in new_commitments}
 
     contradictions: list[Contradiction] = []
+    # 本次检测内已设置 parent 的 child (检测 LLM 一次返回多条反转指向同一 child 的覆盖)
+    set_parent_calls: dict[str, str] = {}
     for draft in result.objects:
         # MVP 范围: 只接受 decision_reversal / commitment_conflict
         if draft.type not in _MVP_CONTRADICTION_TYPES:
@@ -322,27 +337,39 @@ async def run_contradiction_detector(
                 type(exc).__name__,
             )
             continue
-        if not inserted:
-            # 幂等去重: 该矛盾已存在 (重跑同内容), 跳过副作用与返回列表
-            continue
 
-        # 决策路径副作用 (ADR-012 §7): decision_reversal 时把新决策 parent 指向旧决策
+        # 决策路径副作用 (ADR-012 §7): decision_reversal 时把新决策 parent 指向旧决策。
+        # **不管 inserted 与否都执行** —— UPDATE 幂等, 自愈之前瞬时失败的父链 (若上次
+        # 插入成功但 set_decision_parent 失败, 重跑时 insert 命中 PK 返回 False 仍补设)。
         if draft.type == "decision_reversal":
-            try:
-                set_decision_parent(
-                    conn,
-                    decision_id=draft.entity_id_b,
-                    parent_decision_id=draft.entity_id_a,
+            child = draft.entity_id_b
+            parent = draft.entity_id_a
+            if child in set_parent_calls and set_parent_calls[child] != parent:
+                _log.warning(
+                    "contradiction_detector.parent_overwrite meeting_id=%s child=%r "
+                    "old_parent=%r new_parent=%r",
+                    meeting_id,
+                    child,
+                    set_parent_calls[child],
+                    parent,
                 )
+            try:
+                set_decision_parent(conn, decision_id=child, parent_decision_id=parent)
             except Exception as exc:  # noqa: BLE001
                 _log.warning(
                     "contradiction_detector.set_parent_failed meeting_id=%s "
                     "child=%r parent=%r error=%s",
                     meeting_id,
-                    draft.entity_id_b,
-                    draft.entity_id_a,
+                    child,
+                    parent,
                     type(exc).__name__,
                 )
+            else:
+                set_parent_calls[child] = parent
+
+        if not inserted:
+            # 幂等去重: 该矛盾已存在 (重跑同内容), 不重复计入返回列表
+            continue
         contradictions.append(contradiction)
 
     _log.info(

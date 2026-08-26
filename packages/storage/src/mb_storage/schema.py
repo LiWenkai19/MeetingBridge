@@ -2,9 +2,10 @@ r"""
 mb_storage.schema — SQLite DDL + open_database (W2 阶段第一步)
 ==============================================================
 
-架构文档 §4.4 line 297-307 的 8 张主表 (projects / meetings / participants /
-utterances / utterances_fts / decisions / commitments / state_transitions) 的
-DDL 常量 + PRAGMA + 幂等 initialize_schema + open_database Path 组装.
+架构文档 §4.4 line 297-307 的 9 张主表 (projects / meetings / participants /
+utterances / utterances_fts / decisions / commitments / state_transitions /
+contradictions) 的 DDL 常量 + PRAGMA + 幂等 initialize_schema + open_database
+Path 组装.
 
 **注意**: 本 docstring 用 raw string (顶部 r 前缀) 因内含 Windows 路径反斜杠
 (D:\meetingbridge-data\...), 否则 Python 3.12+ 触发 SyntaxWarning: invalid escape.
@@ -13,8 +14,10 @@ DDL 常量 + PRAGMA + 幂等 initialize_schema + open_database Path 组装.
 
 **含**:
 - DDL 常量元组 (`_DDL_STATEMENTS`), IF NOT EXISTS 幂等
-- 5 处 CHECK 约束 (values 与 mb_core.schemas Literal 一一对齐)
-- 5 处 FK ON DELETE SET NULL (avoid single-participant/meeting 删除阻塞, ADR-006)
+- 10 处 enum CHECK 约束 (values 与 mb_core.schemas Literal 一一对齐; contradictions 加
+  type/severity/status/entity_kind_a/entity_kind_b 5 处) + decisions 1 处 self-loop CHECK
+- 6 处 FK ON DELETE SET NULL (avoid single-participant/meeting 删除阻塞, ADR-006;
+  新增 contradictions.project_id)
 - 补齐架构漂移的 7 列 (ADR-006): decisions.made_by/quote; commitments.
   supporting_utterance_ids/quote/confidence; state_transitions.confidence
 - `apply_pragmas(conn)` — 架构 §4.4 line 341: WAL + busy_timeout=5000; 加 foreign_keys=ON
