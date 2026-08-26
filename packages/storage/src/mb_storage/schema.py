@@ -374,6 +374,27 @@ _DDL_STATEMENTS: Final[tuple[str, ...]] = (
         FOREIGN KEY (detected_meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
     )
     """,
+    # 10. facts — 时序事实层 (ADR-013, Step 2)。轻量表, 无枚举 CHECK (entity/attribute/
+    # value 自由文本), 仅 confidence 一条 0..1 范围 CHECK (与 Pydantic 的 ge/le 对称)。
+    # source_meeting_id → meetings CASCADE: 事实是「某次会议引入的」, 删会议跟着走
+    # (对齐 decisions/commitments 的 meeting_id CASCADE)。
+    # 无 project_id 列 (ADR-013 D7): 项目过滤靠 source_meeting_id → meetings.project_id JOIN。
+    # valid_from/valid_to 用 TEXT 存 ISO date, 半开区间 [valid_from, valid_to) (ADR-013 D4)。
+    """
+    CREATE TABLE IF NOT EXISTS facts (
+        id                TEXT PRIMARY KEY,
+        entity            TEXT NOT NULL,
+        attribute         TEXT NOT NULL,
+        value             TEXT NOT NULL,
+        valid_from        TEXT,
+        valid_to          TEXT,
+        source_meeting_id TEXT NOT NULL,
+        quote             TEXT NOT NULL,
+        confidence        REAL NOT NULL CHECK (confidence >= 0.0 AND confidence <= 1.0),
+        created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+        FOREIGN KEY (source_meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+    )
+    """,
 )
 
 
