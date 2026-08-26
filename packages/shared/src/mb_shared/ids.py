@@ -152,10 +152,27 @@ def make_transition_id(commitment_id: str, seq: int) -> str:
     return f"{commitment_id}#tr#{_format_seq(seq)}"
 
 
+def make_contradiction_id(
+    type_: str,
+    entity_id_a: str | None,
+    entity_id_b: str | None,
+    detected_meeting_id: str,
+) -> str:
+    """blake3(type + NUL + a + NUL + b + NUL + detected_meeting_id)[:16]。
+
+    幂等：同一对实体在同一会议里被检测出的矛盾，重跑检测器得到相同 id，
+    repo 层 INSERT OR IGNORE 去重（对齐 meeting_id 的「同一内容=同一 id」哲学）。
+    """
+    _validate_meeting_id(detected_meeting_id)
+    canonical = f"{type_}\x00{entity_id_a or ''}\x00{entity_id_b or ''}\x00{detected_meeting_id}"
+    return blake3_short(canonical, n=16)
+
+
 __all__ = [
     "blake3_short",
     "make_chunk_id_l2",
     "make_commitment_id",
+    "make_contradiction_id",
     "make_decision_id",
     "make_meeting_id",
     "make_meeting_pk",

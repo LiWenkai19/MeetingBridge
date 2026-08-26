@@ -1045,6 +1045,53 @@ class StateTransition(MBBaseModel):
         return self
 
 
+# 矛盾检测 (Pass3, ADR-012)。类型枚举 4 值一次写全，MVP 只产出前两个。
+ContradictionType: TypeAlias = Literal[
+    "factual_contradiction",  # 事实矛盾（阶段 B，暂不产出）
+    "decision_reversal",      # 决策反转：后来会议推翻了早先决策
+    "commitment_conflict",    # 承诺冲突：新承诺与旧承诺内容/deadline 冲突
+    "stance_drift",           # 立场漂移（阶段 B，暂不产出）
+]
+ContradictionSeverity: TypeAlias = Literal["critical", "major", "minor"]
+ContradictionStatus: TypeAlias = Literal["open", "resolved", "dismissed"]
+# entity_kind 说明 entity_id 指向哪张表（决策/承诺/事实），因为 entity_id 是多态的，
+# 无法用单一 FK，与 state_transitions.evidence_chunk_id「无 FK 软引用」同理。
+ContradictionEntityKind: TypeAlias = Literal["decision", "commitment", "fact"]
+# contradiction_id 复用 MEETING_ID_PATTERN（16 hex），由 blake3 幂等生成（见 4.2）。
+ContradictionId: TypeAlias = Annotated[str, StringConstraints(pattern=MEETING_ID_PATTERN)]
+
+
+class ContradictionDraft(MBBaseModel):
+    """LLM output 版（strict 兼容，无 id/status/detected_meeting_id，对称 CommitmentDraft）。"""
+    type: ContradictionType = Field(...)
+    severity: ContradictionSeverity = Field(...)
+    description: str = Field(..., min_length=1, max_length=2000)
+    entity_kind_a: ContradictionEntityKind = Field(...)   # 已有实体（较早会议）
+    entity_id_a: str | None = Field(default=None, max_length=64)
+    entity_kind_b: ContradictionEntityKind = Field(...)   # 新会议实体
+    entity_id_b: str | None = Field(default=None, max_length=64)
+    evidence_chunk_id: ChunkId | None = Field(default=None, min_length=22, max_length=64)
+    reasoning: str = Field(..., max_length=2000)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+
+
+class Contradiction(MBBaseModel):
+    """持久化后完整形态（id/status/detected_meeting_id 由 repo 层填，对称 Commitment）。"""
+    id: ContradictionId = Field(...)
+    type: ContradictionType = Field(...)
+    severity: ContradictionSeverity = Field(...)
+    status: ContradictionStatus = Field(default="open")
+    description: str = Field(..., min_length=1, max_length=2000)
+    entity_kind_a: ContradictionEntityKind = Field(...)
+    entity_id_a: str | None = Field(default=None, max_length=64)
+    entity_kind_b: ContradictionEntityKind = Field(...)
+    entity_id_b: str | None = Field(default=None, max_length=64)
+    detected_meeting_id: str = Field(..., pattern=MEETING_ID_PATTERN)
+    evidence_chunk_id: ChunkId | None = Field(default=None, min_length=22, max_length=64)
+    reasoning: str = Field(..., max_length=2000)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+
+
 __all__ = [
     "AgendaItem",
     "Answer",
@@ -1057,6 +1104,13 @@ __all__ = [
     "CommitmentDraft",
     "CommitmentId",
     "CommitmentState",
+    "Contradiction",
+    "ContradictionDraft",
+    "ContradictionEntityKind",
+    "ContradictionId",
+    "ContradictionSeverity",
+    "ContradictionStatus",
+    "ContradictionType",
     "DECISION_ID_PATTERN",
     "Decision",
     "DecisionId",
