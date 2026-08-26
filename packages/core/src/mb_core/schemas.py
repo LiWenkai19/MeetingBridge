@@ -1092,6 +1092,37 @@ class Contradiction(MBBaseModel):
     confidence: float = Field(..., ge=0.0, le=1.0)
 
 
+# 时序事实层 (阶段 B, ADR-013)。draft=LLM 输出, 完整=持久化, 对称 Contradiction。
+# fact_id 复用 MEETING_ID_PATTERN (16 hex), 由 blake3 幂等生成 (见 4.2)。
+FactId: TypeAlias = Annotated[str, StringConstraints(pattern=MEETING_ID_PATTERN)]
+
+
+class FactDraft(MBBaseModel):
+    """LLM output 版 (strict 兼容, 无 id/valid_*/source_meeting_id, 对称 ContradictionDraft)。
+
+    entity=领域/主题, attribute=维度(无子维度填 "整体"), value=取值。三者是规则匹配的键,
+    prompt 必须强制跨会议同一事实用完全相同的 entity+attribute 字符串 (见 Step 3)。
+    """
+    entity: str = Field(..., min_length=1, max_length=200)
+    attribute: str = Field(..., min_length=1, max_length=200)
+    value: str = Field(..., min_length=1, max_length=500)
+    quote: str = Field(..., min_length=1, max_length=2000)   # 原文引用 (从 decision/commitment 的 statement/quote 取)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+
+
+class Fact(MBBaseModel):
+    """持久化后完整形态 (id/valid_*/source_meeting_id 由 extractor 填, 对称 Contradiction)。"""
+    id: FactId = Field(...)
+    entity: str = Field(..., min_length=1, max_length=200)
+    attribute: str = Field(..., min_length=1, max_length=200)
+    value: str = Field(..., min_length=1, max_length=500)
+    valid_from: date | None = Field(default=None)   # source 会议的 meeting_date; 未知=None (ADR-013 D3)
+    valid_to: date | None = Field(default=None)     # 被更新时置为后续会议日期; 否则 None=至今
+    source_meeting_id: str = Field(..., pattern=MEETING_ID_PATTERN)
+    quote: str = Field(..., min_length=1, max_length=2000)
+    confidence: float = Field(..., ge=0.0, le=1.0)
+
+
 __all__ = [
     "AgendaItem",
     "Answer",
@@ -1117,6 +1148,9 @@ __all__ = [
     "DecisionType",
     "Degradation",
     "DegradationCategory",
+    "Fact",
+    "FactDraft",
+    "FactId",
     "Lang",
     "MBBaseModel",
     "MEETING_ID_PATTERN",

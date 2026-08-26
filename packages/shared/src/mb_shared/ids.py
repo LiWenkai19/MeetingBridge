@@ -168,12 +168,26 @@ def make_contradiction_id(
     return blake3_short(canonical, n=16)
 
 
+def make_fact_id(entity: str, attribute: str, value: str, source_meeting_id: str) -> str:
+    """blake3(entity + NUL + attribute + NUL + value + NUL + source_meeting_id)[:16]。
+
+    幂等：同一会议抽取出的同一事实 (同 entity+attribute+value) 重跑得到相同 id，
+    repo 层 INSERT OR IGNORE 去重（对齐 make_contradiction_id 的「内容哈希」哲学）。
+    注意：value 是自由文本，跨轮措辞变化（「100万」vs「100万元」）会产生不同 id，
+    这是 MVP 已知局限（归一化是后续工作），见 ADR-013 D6。
+    """
+    _validate_meeting_id(source_meeting_id)
+    canonical = f"{entity}\x00{attribute}\x00{value}\x00{source_meeting_id}"
+    return blake3_short(canonical, n=16)
+
+
 __all__ = [
     "blake3_short",
     "make_chunk_id_l2",
     "make_commitment_id",
     "make_contradiction_id",
     "make_decision_id",
+    "make_fact_id",
     "make_meeting_id",
     "make_meeting_pk",
     "make_transition_id",
