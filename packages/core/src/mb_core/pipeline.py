@@ -69,7 +69,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from mb_core import __version__ as _MB_CORE_VERSION
-from mb_core.chunker import fallback_hard_split, to_l1_chunks, to_l2_chunks
+from mb_core.chunker import fallback_hard_split, split_long_transcript, to_l1_chunks, to_l2_chunks
 from mb_core.ingest.base import IngestionAdapter, IngestionRejectedError  # noqa: F401
 from mb_core.ingest.upload import UploadAdapter
 from mb_core.passes.pass1_segment import run_pass1
@@ -77,6 +77,8 @@ from mb_core.passes.pass2_extract import run_pass2
 from mb_core.passes.pass4_summary import run_pass4
 from mb_core.schemas import (
     Chunk,
+    CommitmentDraft,
+    Decision,
     MeetingExtraction,
     MeetingTemporalContext,
     Pass1Result,
@@ -86,7 +88,7 @@ from mb_core.schemas import (
     RawTranscript,
 )
 from mb_shared.embedding import estimate_tokens
-from mb_shared.ids import make_chunk_id_l2
+from mb_shared.ids import make_chunk_id_l2, make_commitment_id, make_decision_id
 
 
 _log = logging.getLogger(__name__)
@@ -256,9 +258,8 @@ async def run_pipeline(
     - `IngestionRejectedError`: adapter 无法解析 raw_text (透传)
     - `ValueError`: raw > 40k char (W1 上限, 阶段二分段并行)
     - Pass1/2/4 单点 LLM 失败: log.warning 后走启发式兜底 / placeholder, Pipeline 不 crash
-    - **Pipeline 不 crash 契约**: 除 Ingest 拒收和 raw 超上限外, 尽量返回可用的 PipelineOutput
+    - **Pipeline 不 crash 契约**: 除 Ingest 拒收外, 尽量返回可用的 PipelineOutput; >40k 走分段 map-reduce
     """
-    pipeline_start_ns = time.perf_counter_ns()
 
     # ─── Step 1: Ingest ─────────────────────────────────────────
     if adapter is None:
@@ -267,10 +268,40 @@ async def run_pipeline(
 
     total_char = sum(len(u.text) for u in raw.utterances)
     if total_char > _PIPELINE_RAW_CHAR_LIMIT:
-        raise ValueError(
-            f"run_pipeline W1 不支持 total_char={total_char} > "
-            f"{_PIPELINE_RAW_CHAR_LIMIT} (阶段二 map-reduce)"
+        # 阶段 C-1: >40k 长会议走分段 map-reduce (不再 fail-fast)
+        return await _run_long_meeting_map_reduce(
+            raw,
+            llm,
+            model=model,
+            meeting_timezone=meeting_timezone,
+            meeting_date_override=meeting_date_override,
+            progress_callback=progress_callback,
         )
+    return await _run_pipeline_core(
+        raw,
+        llm,
+        model=model,
+        meeting_timezone=meeting_timezone,
+        meeting_date_override=meeting_date_override,
+        progress_callback=progress_callback,
+    )
+
+
+async def _run_pipeline_core(
+    raw: RawTranscript,
+    llm: Any,
+    *,
+    model: str | None = None,
+    meeting_timezone: str = "Asia/Shanghai",
+    progress_callback: Any | None = None,
+    meeting_date_override: date | None = None,
+) -> PipelineOutput:
+    """run_pipeline 核心: 接受已 ingest 的 RawTranscript, 跑 L1+Pass1+Pass2+Pass4+组装。
+
+    与 run_pipeline 的区别: 不做 ingest (raw 已就绪), 供单会议与 map-reduce 分段复用。
+    """
+    pipeline_start_ns = time.perf_counter_ns()
+    total_char = sum(len(u.text) for u in raw.utterances)
 
     _log.info(
         "pipeline.start meeting_id=%s total_char=%d n_utterances=%d",
@@ -414,6 +445,142 @@ async def run_pipeline(
         extraction=extraction,
         raw=raw,
         temporal_context=temporal_context,
+        l1_chunks=l1_chunks,
+        l2_chunks=l2_chunks,
+    )
+
+
+async def _run_long_meeting_map_reduce(
+    raw: RawTranscript,
+    llm: Any,
+    *,
+    model: str | None,
+    meeting_timezone: str,
+    meeting_date_override: date | None,
+    progress_callback: Any | None,
+) -> PipelineOutput:
+    """阶段 C-1: >40k 长会议分段并行 (map), 合并产出 (reduce)。
+
+    meeting_id 幂等不破: raw 是全文 ingest 的产物 (meeting_id=blake3(全文)), 分段只是把
+    utterances 切片构造子 RawTranscript, utterance_id 保持全局 seq, 不重新 hash。
+    """
+    segments = split_long_transcript(raw.utterances)
+    _log.info(
+        "pipeline.map_reduce meeting_id=%s segments=%d total_char=%d",
+        raw.meeting_id,
+        len(segments),
+        sum(len(u.text) for u in raw.utterances),
+    )
+    if progress_callback is not None:
+        progress_callback("segment", f"长会议分段为 {len(segments)} 段, 逐段处理…")
+
+    seg_outputs: list[PipelineOutput] = []
+    for idx, seg in enumerate(segments):
+        if progress_callback is not None:
+            progress_callback("segment", f"正在处理第 {idx + 1}/{len(segments)} 段…")
+        seg_raw = raw.model_copy(update={"utterances": seg})
+        seg_out = await _run_pipeline_core(
+            seg_raw,
+            llm,
+            model=model,
+            meeting_timezone=meeting_timezone,
+            meeting_date_override=meeting_date_override,
+            progress_callback=progress_callback,
+        )
+        seg_outputs.append(seg_out)
+
+    return _reduce_segments(raw, seg_outputs)
+
+
+def _reduce_segments(
+    raw: RawTranscript,
+    seg_outputs: list[PipelineOutput],
+) -> PipelineOutput:
+    """合并各段产出: L1/L2 chunks + decisions/commitments (重新编号 + overlap 去重) + 全局 summary。
+
+    - L1 chunk_id = utterance_id (全局), 直接合并去重。
+    - L2 chunk_id / decision_id / commitment_id 段内 seq 局部, 全局重编 (确定性: 段序 + 段内序)。
+    - decisions/commitments 用 utterance_ids 去重 (overlap 的 utterance 在相邻段重复出现)。
+    - Pass1 取第一段的 title/meeting_date (会议元数据全局), chunks 已合并进 l2_chunks。
+    - Pass4 全局 summary 用第一个非 placeholder 段摘要 (真 map-reduce 的 reduce 留后续优化)。
+    """
+    mid = raw.meeting_id
+
+    # 1. L1 chunks: chunk_id = utterance_id (全局唯一), 直接合并去重
+    l1_chunks: list[Chunk] = []
+    seen_l1: set[str] = set()
+    for out in seg_outputs:
+        for c in out.l1_chunks:
+            if c.chunk_id not in seen_l1:
+                seen_l1.add(c.chunk_id)
+                l1_chunks.append(c)
+
+    # 2. L2 chunks: 全局重编 chunk_id
+    l2_chunks: list[Chunk] = []
+    l2_seq = 1
+    for out in seg_outputs:
+        for chunk in out.l2_chunks:
+            l2_chunks.append(
+                chunk.model_copy(update={"chunk_id": make_chunk_id_l2(mid, l2_seq)})
+            )
+            l2_seq += 1
+
+    # 3. decisions/commitments: utterance_ids 去重 + 全局重编 id
+    decisions: list[Decision] = []
+    seen_dec: set[tuple[str, ...]] = set()
+    dec_seq = 1
+    commitments: list[CommitmentDraft] = []
+    seen_com: set[tuple[str, ...]] = set()
+    com_seq = 1
+    for out in seg_outputs:
+        for d in out.extraction.pass2.decisions:
+            key = tuple(sorted(d.utterance_ids))
+            if key in seen_dec:
+                continue
+            seen_dec.add(key)
+            decisions.append(d.model_copy(update={"id": make_decision_id(mid, dec_seq)}))
+            dec_seq += 1
+        for com in out.extraction.pass2.commitments:
+            key = tuple(sorted(com.utterance_ids))
+            if key in seen_com:
+                continue
+            seen_com.add(key)
+            commitments.append(com.model_copy(update={"id": make_commitment_id(mid, com_seq)}))
+            com_seq += 1
+
+    # 4. Pass1: 取第一段 title/meeting_date; chunks 已合并进 l2_chunks, 清空避免重复
+    first = seg_outputs[0]
+    pass1 = first.extraction.pass1.model_copy(update={"chunks": []})
+
+    # 5. Pass4: 第一个非 placeholder 段摘要 (简化; 真正的 reduce 摘要留后续)
+    summary = first.extraction.pass4.meeting_summary
+    tldr = first.extraction.pass4.tldr
+    for out in seg_outputs:
+        if "占位" not in out.extraction.pass4.meeting_summary:
+            summary = out.extraction.pass4.meeting_summary
+            tldr = out.extraction.pass4.tldr
+            break
+    pass4 = Pass4Result(meeting_summary=summary, tldr=tldr)
+
+    # 6. 组装
+    latency_s = sum(o.extraction.pipeline_meta.total_latency_s for o in seg_outputs)
+    pipeline_meta = PipelineMeta(
+        total_cost_usd=0.0,
+        total_latency_s=latency_s,
+        model_used=first.extraction.pipeline_meta.model_used,
+        pipeline_version=_MB_CORE_VERSION,
+    )
+    extraction = MeetingExtraction(
+        meeting_id=mid,
+        pass1=pass1,
+        pass2=Pass2Result(decisions=decisions, commitments=commitments),
+        pass4=pass4,
+        pipeline_meta=pipeline_meta,
+    )
+    return PipelineOutput(
+        extraction=extraction,
+        raw=raw,
+        temporal_context=first.temporal_context,
         l1_chunks=l1_chunks,
         l2_chunks=l2_chunks,
     )

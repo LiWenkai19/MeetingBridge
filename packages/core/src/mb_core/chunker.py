@@ -51,6 +51,12 @@ _L2_TIME_GAP_MS = 120_000
 _L2_MAX_UTTERANCES = 8
 _L2_TEXT_HARD_MAX = 5000  # 与 Chunk model_validator L2 分支保持一致
 
+# 长会议 map-reduce 分段参数 (阶段 C-1):
+# - 每段目标 30k char (留 10k 缓冲给 pipeline 40k 上限 + overlap 冗余)
+# - 段间拖尾 overlap 1 条 utterance (对齐 L2 chunker 的 overlap 策略)
+_LONG_MEETING_SEGMENT_CHARS = 30_000
+_LONG_MEETING_OVERLAP = 1
+
 
 def to_l1_chunks(utterances: list[Utterance], meeting_id: str) -> list[Chunk]:
     """L1 chunker: 每条 Utterance → 一个 Chunk (架构 §4.2 line 236-237)。
@@ -380,4 +386,62 @@ def fallback_hard_split(
     return chunks
 
 
-__all__ = ["fallback_hard_split", "to_l1_chunks", "to_l2_chunks"]
+def split_long_transcript(
+    utterances: list[Utterance],
+    *,
+    max_chars: int = _LONG_MEETING_SEGMENT_CHARS,
+    overlap: int = _LONG_MEETING_OVERLAP,
+) -> list[list[Utterance]]:
+    """把超长转写按 utterance 边界切成多个段 (每段累计字符 < max_chars), 段间拖尾 overlap。
+
+    阶段 C-1 map-reduce 的分段策略: >40k 的转写不能一次塞进 LLM, 切成多个段分别跑
+    pipeline 再合并 (reduce)。段内 utterance 保持原顺序与原 utterance_id (全局 seq,
+    **不重新编号**, 保证 meeting_id/utterance_id 幂等不变)。
+
+    **切分规则** (贪心, 纯函数):
+    - 累计字符达到 max_chars 时在当前 utterance 之后切段 (段边界必落在 utterance 之间)
+    - 段间 overlap: 下一段从上一段最后 overlap 条 utterance 开始 (拖尾 overlap, 保持
+      跨段上下文; 对齐 to_l2_chunks 的 overlap 策略)
+    - 总字数 <= max_chars 时返回单段 (含全部 utterances)
+
+    **边界**:
+    - 空 utterances -> []
+    - 单条 utterance 超 max_chars -> 该 utterance 独占一段 (不硬拆单条; 调用方 decide)
+    - overlap 导致起点不前进时 (单条超限) -> 前进到下一条, 防死循环
+
+    **纯函数**: 不产生 Chunk / 不分配 chunk_id, 只做 utterances 分组; 段的 chunk/decision
+    全局编号问题由 map-reduce 层 (pipeline) 处理。
+    """
+    if not utterances:
+        return []
+    n = len(utterances)
+
+    segments: list[list[Utterance]] = []
+    i = 0
+    while i < n:
+        cur = [utterances[i]]
+        cur_chars = _len_of_text(utterances[i].text)
+        j = i + 1
+        while j < n:
+            next_chars = _len_of_text(utterances[j].text)
+            # 加进 next 后超 max_chars -> 切段 (预留 1 个换行分隔符预算)
+            if cur_chars + next_chars + 1 > max_chars:
+                break
+            cur.append(utterances[j])
+            cur_chars += next_chars + 1
+            j += 1
+
+        segments.append(cur)
+        if j >= n:
+            break
+        # overlap: 下段从本段最后 overlap 条开始; 若 overlap 让起点原地踏步 (本段只有
+        # 1 条即单条超限), 前进到 j 避免死循环
+        next_i = j - overlap
+        if next_i <= i:
+            next_i = j
+        i = next_i
+
+    return segments
+
+
+__all__ = ["fallback_hard_split", "split_long_transcript", "to_l1_chunks", "to_l2_chunks"]
