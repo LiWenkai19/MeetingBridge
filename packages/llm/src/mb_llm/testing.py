@@ -79,7 +79,7 @@ class FakeCall(MBBaseModel):
     max_tokens: int
     pass_name: Literal[
         "pass1", "pass2", "pass4", "qa", "commitment_tracker",
-        "project_summary", "contradiction", "other",
+        "project_summary", "contradiction", "fact_extractor", "other",
     ]
     meeting_id: str | None = None
 
@@ -122,7 +122,7 @@ class FakeLLM:
         timeout_s: int = 60,  # noqa: ARG002 (兼容 LLMClient 签名)
         pass_name: Literal[
             "pass1", "pass2", "pass4", "qa", "commitment_tracker",
-            "contradiction", "other",
+            "contradiction", "fact_extractor", "other",
         ] = "other",
         meeting_id: str | None = None,
         temperature: float = 0.0,  # noqa: ARG002
@@ -171,7 +171,7 @@ class FakeLLM:
         max_retries: int = 3,  # noqa: ARG002
         pass_name: Literal[
             "pass1", "pass2", "pass4", "qa", "commitment_tracker",
-            "contradiction", "other",
+            "contradiction", "fact_extractor", "other",
         ] = "other",
         meeting_id: str | None = None,
         temperature: float = 0.0,  # noqa: ARG002
