@@ -78,7 +78,7 @@ def test_run_ingest_pipeline_happy_path(tmp_path, pipeline_output) -> None:
         phases = []
         while not events.empty():
             phases.append(events.get().phase)
-        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "done"]
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "facts", "done"]
         result, output = result_container[0]
         assert result is not None
         assert output is pipeline_output
@@ -233,7 +233,7 @@ def test_run_ingest_pipeline_tracker_failure_does_not_block(tmp_path, pipeline_o
         while not events.empty():
             phases.append(events.get().phase)
         # tracker phase emitted, but done still follows (not error)
-        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "done"]
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "facts", "done"]
         result, _ = result_container[0]
         assert result is not None  # ingest still succeeded
         assert get_meeting(conn, pipeline_output.raw.meeting_id).status == "ready"
@@ -410,7 +410,7 @@ def test_run_ingest_pipeline_contradiction_failure_does_not_block(
         while not events.empty():
             phases.append(events.get().phase)
         # contradiction phase emitted, but done still follows (not error)
-        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "done"]
+        assert phases == ["pipeline", "embedding", "persist", "tracker", "contradiction", "facts", "done"]
         result, _ = result_container[0]
         assert result is not None  # ingest still succeeded
         assert get_meeting(conn, pipeline_output.raw.meeting_id).status == "ready"
