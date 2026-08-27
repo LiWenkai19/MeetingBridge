@@ -19,6 +19,7 @@ from mb_core.pipeline import PipelineOutput, run_pipeline
 from mb_llm.client import LLMClient
 from mb_retrieval.commitment_tracker import run_commitment_tracker
 from mb_retrieval.contradiction_detector import run_contradiction_detector
+from mb_retrieval.fact_extractor import run_fact_extractor
 from mb_shared.config import Settings
 from mb_shared.embedding import EmbeddingError, SiliconFlowEmbedding
 from mb_shared.ids import make_meeting_id
@@ -88,6 +89,7 @@ def run_ingest_pipeline(
     tracker_runner: Callable[..., Awaitable[Any]] | None = None,
     project_summary_runner: Callable[..., Awaitable[Any]] | None = None,
     contradiction_runner: Callable[..., Awaitable[Any]] | None = None,
+    fact_extractor_runner: Callable[..., Awaitable[Any]] | None = None,
     meeting_date_override: date | None = None,
     result_container: list[tuple[PersistMeetingResult | None, PipelineOutput | None]] | None = None,
 ) -> None:
@@ -345,6 +347,45 @@ def run_ingest_pipeline(
                 except Exception as exc:  # noqa: BLE001
                     _log.warning(
                         "web_ingest.contradiction_failed meeting_id=%s error=%s",
+                        result.meeting_id,
+                        type(exc).__name__,
+                    )
+
+            # ─── Fact extractor (ADR-013) ─────────────────────────────
+            # 新会议持久化 + 矛盾检测后, 从决策/承诺里抽「可量化/可变更的事实」落 facts 表,
+            # 并做规则对账 (作废旧事实 valid_to + 落 factual_contradiction/stance_drift)。
+            # 只在 created 时跑 (already_ready 幂等命中不重复抽取)。失败不阻断 ingest
+            # (persist 已成功), 仅 log.warning。对称 contradiction 注入。注意: 不需要
+            # chunks (facts 锚 source_meeting_id + quote, 无 chunk 级锚点, ADR-013 D2)。
+            if result.disposition == "created":
+                _emit(
+                    events,
+                    phase="facts",
+                    message="正在抽取时序事实…",
+                    started_at=started_at,
+                )
+                extractor = fact_extractor_runner or run_fact_extractor
+                llm_f: LLMClient | None = (
+                    LLMClient(settings) if fact_extractor_runner is None else None
+                )
+
+                async def _facts_and_close() -> None:
+                    try:
+                        await extractor(
+                            conn=conn,
+                            meeting_id=result.meeting_id,
+                            llm=llm_f,
+                            project_id=normalized_project_id,
+                        )
+                    finally:
+                        if llm_f is not None:
+                            await llm_f.aclose()
+
+                try:
+                    asyncio.run(_facts_and_close())
+                except Exception as exc:  # noqa: BLE001
+                    _log.warning(
+                        "web_ingest.facts_failed meeting_id=%s error=%s",
                         result.meeting_id,
                         type(exc).__name__,
                     )
