@@ -178,6 +178,10 @@ def _reconcile_facts(
       - 旧.value != 新.value -> close_fact(旧, valid_to=meeting_date) + 落 stance_drift
       - 旧.value == 新.value -> close_fact(旧, valid_to=meeting_date), 不落矛盾 (重申)
     """
+    if project_id is None:
+        _log.info("fact_extractor.reconcile_skip_no_project meeting_id=%s", meeting_id)
+        return []
+
     if meeting_date is None:
         _log.info("fact_extractor.reconcile_skip_no_date meeting_id=%s", meeting_id)
         return []
@@ -199,10 +203,12 @@ def _reconcile_facts(
         old_by_key.setdefault(_norm_key(f.entity, f.attribute), []).append(f)
 
     contradictions: list[Contradiction] = []
+    closed_old_ids: set[str] = set()  # 同一 old fact 只 close + 只落一条 drift (LLM 可能产多个近似 value)
     for new_fact in new_facts:
         key = _norm_key(new_fact.entity, new_fact.attribute)
         for old_fact in old_by_key.get(key, []):
-            # 重申 (同值): 只关旧事实, 不落矛盾
+            if old_fact.id in closed_old_ids:
+                continue  # 已处理过 (多近似 value 只取第一条 drift)
             try:
                 close_fact(conn, old_fact.id, valid_to=meeting_date)
             except Exception as exc:  # noqa: BLE001
@@ -212,13 +218,15 @@ def _reconcile_facts(
                     type(exc).__name__,
                 )
                 continue
-            if old_fact.value == new_fact.value:
+            closed_old_ids.add(old_fact.id)
+            # 重申 (同值, strip 后比较): 只关旧事实, 不落矛盾
+            if old_fact.value.strip() == new_fact.value.strip():
                 continue
             contradiction = _build_fact_contradiction(
                 "stance_drift", old_fact, new_fact, meeting_id
             )
             try:
-                insert_contradiction(conn, contradiction, project_id=project_id)
+                is_new = insert_contradiction(conn, contradiction, project_id=project_id)
             except Exception as exc:  # noqa: BLE001
                 _log.warning(
                     "fact_extractor.drift_insert_failed old_id=%s new_id=%s error=%s",
@@ -227,7 +235,8 @@ def _reconcile_facts(
                     type(exc).__name__,
                 )
                 continue
-            contradictions.append(contradiction)
+            if is_new:
+                contradictions.append(contradiction)
 
     _log.info(
         "fact_extractor.reconcile_done meeting_id=%s new=%d old=%d drift=%d",
@@ -250,6 +259,10 @@ def _detect_fact_contradictions(
     detected_meeting_id = 较新事实 (valid_from 更晚) 的 source_meeting_id, 保证
     make_contradiction_id 跨重跑确定性稳定 (同 id 幂等去重)。
     """
+    if project_id is None:
+        _log.info("fact_extractor.detect_skip_no_project")
+        return []
+
     facts = [f for f in list_facts(conn, project_id=project_id) if f.valid_from is not None]
     by_key: dict[tuple[str, str], list[Fact]] = {}
     for f in facts:
@@ -262,9 +275,9 @@ def _detect_fact_contradictions(
         for i in range(len(key_facts)):
             for j in range(i + 1, len(key_facts)):
                 a, b = key_facts[i], key_facts[j]
-                if a.value == b.value:
+                if a.value.strip() == b.value.strip():
                     continue  # 同值非矛盾
-                # valid_from 已在第 214 行过滤非 None, 这里 cast 掉 mypy 无法跨索引收窄的类型
+                # valid_from 已在第 266 行过滤非 None, 这里 cast 掉 mypy 无法跨索引收窄的类型
                 if not _interval_overlap(
                     cast(date, a.valid_from),
                     a.valid_to,
@@ -280,7 +293,7 @@ def _detect_fact_contradictions(
                     new_fact.source_meeting_id,
                 )
                 try:
-                    insert_contradiction(conn, contradiction, project_id=project_id)
+                    is_new = insert_contradiction(conn, contradiction, project_id=project_id)
                 except Exception as exc:  # noqa: BLE001
                     _log.warning(
                         "fact_extractor.contradiction_insert_failed a=%s b=%s error=%s",
@@ -289,7 +302,8 @@ def _detect_fact_contradictions(
                         type(exc).__name__,
                     )
                     continue
-                contradictions.append(contradiction)
+                if is_new:
+                    contradictions.append(contradiction)
 
     _log.info(
         "fact_extractor.detect_done facts=%d contradictions=%d",

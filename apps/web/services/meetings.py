@@ -7,7 +7,7 @@ import threading
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from mb_core.schemas import Contradiction, ContradictionStatus, Decision
+from mb_core.schemas import Contradiction, ContradictionStatus, Decision, Fact
 
 from mb_storage.sqlite_repo import (
     MeetingRecord,
@@ -28,6 +28,7 @@ from mb_storage.sqlite_repo import (
     list_commitments as _list_commitments,
     list_contradictions as _list_contradictions,
     list_decisions_by_project as _list_decisions_by_project,
+    list_facts as _list_facts,
     list_meetings as _list_meetings,
     list_project_timeline as _list_project_timeline,
     list_projects as _list_projects,
@@ -295,3 +296,18 @@ def set_contradiction_status(
     """人工把矛盾标记为 resolved/dismissed (MANUAL 语义, 对齐 complete_commitment)。"""
     with lock:
         return _set_contradiction_status(conn, contradiction_id, status)
+
+
+def list_facts(
+    conn: sqlite3.Connection,
+    *,
+    lock: threading.RLock,
+    project_id: str | None = None,
+    active_only: bool = False,
+) -> list[Fact]:
+    """列时序事实 (project_id=None 不过滤, active_only=True 只列 valid_to IS NULL)。
+
+    供第 8 页事实时间线。项目过滤靠 JOIN meetings (facts 表无 project_id 列, ADR-013 D7)。
+    """
+    with lock:
+        return _list_facts(conn, project_id=project_id, active_only=active_only)

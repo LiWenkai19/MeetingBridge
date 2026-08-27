@@ -3,7 +3,7 @@
 > **维护约定**: 每完成一个 Task 后追加/修改本文档相关章节 (§3 模块清单、§6 开发进度、必要时 §4 契约)。
 > 权威架构见 `../docs/ARCHITECTURE.md`; 本文档记录**当前实际落地状态**, 与源码同步演化。
 
-- **最后更新**: 2026-08-26 (阶段 A 矛盾检测 Step 0-6: ADR-012 + Contradiction schema/storage/detector + ingest/due-date 接线 + 决策路径可视化; 163 tests, ruff+mypy 双绿)
+- **最后更新**: 2026-08-26 (阶段 B 时序事实层 Step 0-6: ADR-013 + facts 表 + fact_extractor + 规则型 factual/stance; 174 tests, ruff+mypy 双绿)
 - **代码根**: `E:\25-26summer\会议分析Agent\meetingbridge\`
 - **架构文档**: `E:\25-26summer\会议分析Agent\docs\ARCHITECTURE.md`
 - **开发计划**: `D:\.claude\plans\floofy-gathering-candle.md`
@@ -923,6 +923,35 @@ contradictions = await run_contradiction_detector(conn, chunks, meeting_id, llm,
 **已知限制**: `copy_meeting_to_project` 不复制跨会议矛盾 (副本无矛盾/决策路径);
 existing 实体列表无上限 (大项目超 context 静默 no-op, 待加 cap)。
 
+### 3.25 时序事实层 (Step 1-6, ADR-013)
+
+```python
+from mb_retrieval.fact_extractor import run_fact_extractor
+
+# 新会议导入后, 从决策/承诺里抽「可量化/可变更的事实」落 facts 表, 并做规则对账
+facts = await run_fact_extractor(conn, meeting_id, llm, project_id=pid)
+```
+
+阶段 B: 回答「目标人群 7 月 Z 世代、8 月改 25-35 岁, 是哪次会议定的」这类**事实级**问题。
+借 graphiti 的「有效区间 + 冲突作废」范式落在 SQLite 上, **不引 Neo4j**。补齐阶段 A 没做的
+`factual_contradiction` / `stance_drift` 两类矛盾 (纯规则, 无 LLM)。
+
+- **schema (Step 1)**: `Fact` / `FactDraft` / `FactId` (entity=领域 / attribute=维度 / value=取值,
+  自由文本无枚举 CHECK); `make_fact_id` = blake3(entity+attribute+value+source_meeting_id)[:16]。
+- **storage (Step 2)**: `facts` 第 10 张表 (**无 project_id 列**, ADR-013 D7; 仅 confidence 一条
+  0..1 CHECK); mapper date↔ISO TEXT; 3 repo 函数 (`insert_fact` `ON CONFLICT(id)` 幂等 /
+  `list_facts` JOIN meetings 过滤 project+ready / `close_fact` 作废旧事实保留审计)。
+- **extractor (Step 3)**: `run_fact_extractor` 从 decisions/commitments 抽事实 (LLM, 无需 chunks)
+  + 纯规则: `_reconcile_facts` (关旧事实 valid_to + 落 `stance_drift`) /
+  `_detect_fact_contradictions` (半开区间 [valid_from, valid_to) 重叠 → `factual_contradiction`)。
+  `valid_from` 用 meeting_date (非 created_at, ADR-013 D3); 未知 → NULL → 不参与区间检测。
+- **接线 (Step 4)**: ingest created 后调 extractor (`fact_extractor_runner` 注入, 失败不阻断)。
+- **可视化 (Step 5)**: `list_facts` facade + `8_facts.py` 页 (按 (entity, attribute) 分组渲染
+  value 演化时间线); 第 7 页天然能渲染 fact 类矛盾 (阶段 A 已预留类型标签/entity_kind)。
+
+**已知限制**: facts 不参与 `copy_meeting_to_project`; `Fact.quote` 未做 substring 护栏 (LLM
+可能产出不可回溯的引用); value 仅 strip 不 casefold (措辞变化会产生假矛盾, ADR-013 D6)。
+
 ---
 
 ## 4. 关键契约
@@ -996,6 +1025,7 @@ seq 一律 5 位 zero-pad, 5-10 位十进制 (上限 99_999_999)。
 | 010 | 会议复制 + Composite PK 被取代 (copy scheme, Task 39) | Superseded |
 | 011 | 项目级总结 (基于摘要二次聚合 + 滚动更新) | Accepted |
 | 012 | 矛盾检测 (Pass3) 走增量配对 + 决策路径由检测器回填 + facts 表推迟到阶段 B | Accepted |
+| 013 | 时序事实层 (facts 表 + 规则型 factual/stance 检测) | Accepted |
 
 ---
 
@@ -1121,7 +1151,9 @@ asyncio.run(main())
 
 | 阶段 A | 矛盾检测 + 决策路径 (Step 0-6, ADR-012): Contradiction/ContradictionDraft + 5 别名 (schemas) + make_contradiction_id (ids); contradictions 第 9 张表 + mapper + 5 repo 函数 (storage); run_contradiction_detector 增量配对 + 幻觉护栏 + 幂等 + decision_reversal 副作用 (retrieval); ingest 接线 + due-date 启动接线; 7_contradictions 页 + 3 facade (web) | schemas.py + ids.py + schema.py + mappers.py + sqlite_repo.py + contradiction_detector.py + ingest.py + lifecycle.py + meetings.py + 7_contradictions.py + tests/{storage,retrieval,web} 3 测试 + docs/adr/012 | 2 (双 agent 对抗审查; 修 3 major + 3 minor/nit) |
 
-**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix + 阶段 A 矛盾检测 (Step 0-6); 163 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺; 矛盾检测/决策路径闭环。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免); 矛盾检测 Step 0-6 走双 agent 对抗审查**。
+| 阶段 B | 时序事实层 (Step 0-6, ADR-013): Fact/FactDraft/FactId + make_fact_id (schemas/ids); facts 第 10 张表 + mapper + 3 repo 函数 (storage); run_fact_extractor LLM 抽取 + 纯规则对账/区间检测 (retrieval); ingest 接线 + fact_extractor_runner 注入; 8_facts 页 + list_facts facade (web) | schemas.py + ids.py + schema.py + mappers.py + sqlite_repo.py + fact_extractor.py + ingest.py + meetings.py + 8_facts.py + tests/{storage,retrieval,web} 3 测试 + docs/adr/013 | 2 (双 agent 对抗审查; 修 1 critical + 5 minor/nit) |
+
+**累计**: **44 主 Task (W1 0-20, W2 21-28, W3 29-30, W3.5 31, W4 32-34, W5 35-36, W5.5 37, W5.6 38, W5.7 39, W5.8 40, W5.9 41, W5.10 42, W5.11 43, W5.12 44) 全部完成 + 5 bugfix + 阶段 A 矛盾检测 (Step 0-6) + 阶段 B 时序事实层 (Step 0-6); 174 tests pass**。时间线会议级粒度 + 导入填日期按比例分布; 新建项目真正落库; Kanban 可手动完成/编辑承诺; 矛盾检测/决策路径闭环; 时序事实层 (facts + 规则型 factual/stance)。**注: Task 31-44 + bugfix 未走完整对抗审查 (用户指示暂免); 矛盾检测 + 时序事实层 Step 0-6 走双 agent 对抗审查**。
 
 ### 6.3 W1 收官验证
 
@@ -1529,3 +1561,21 @@ Task 31-36 与后续 bugfix PR 合并时未走完整对抗审查, 引入 lint/ty
   已知限制: copy_meeting_to_project 不复制矛盾; existing 实体列表无上限 (待加 cap)。
   落地: git log Step 0/3/4.1/4.2 (13a9b4b) + PR #13 Step 5 合并 (bc6ad30)。
   **163 tests pass (新 18), ruff 0, mypy 0。** 矛盾检测/决策路径闭环。
+- 2026-08-26 · **阶段 B 时序事实层 (Step 0-6, ADR-013)**:
+  产品定位: 竞品调研「时序事实层」——回答「目标人群 7 月 Z 世代、8 月改 25-35 岁, 是哪次会议定的」。
+  借 graphiti 的「有效区间 + 冲突作废」范式落在 SQLite, 不引 Neo4j。补齐阶段 A 没做的 factual/stance。
+  (1) Step 0: ADR-013 (7 条决策: post-ingest 抽取 / triple 约定 / valid_from=meeting_date /
+      半开区间 / 身份键 strip+casefold / 幂等 id / 无 project_id)。
+  (2) Step 1: schemas 加 Fact/FactDraft/FactId; ids 加 make_fact_id。
+  (3) Step 2: facts 第 10 张表 (无枚举 CHECK) + mapper + 3 repo 函数。
+  (4) Step 3: run_fact_extractor LLM 抽取 + _reconcile_facts / _detect_fact_contradictions 纯规则。
+  (5) Step 4: ingest 接线 (fact_extractor_runner 注入)。
+  (6) Step 5: list_facts facade + 8_facts 页 (事实时间线)。
+  (7) Step 6: 补 test_facts.py + test_fact_extractor.py + ingest 测试; 双 agent 对抗审查。
+  审查发现并修复 (1 critical + 5 minor/nit):
+  - insert_fact INSERT OR IGNORE → ON CONFLICT(id) DO NOTHING (复现阶段 A 的 critical)
+  - value strip 归一化; reconcile 内 old_fact 去重 (避免多 drift)
+  - _reconcile/_detect 加 project_id=None 早退; insert_contradiction 返回值检查; 注释行号
+  已知限制: facts 不参与 copy; quote 无 substring 护栏; value 措辞变化产生假矛盾 (D6)。
+  落地: PR #14-18 (同事 A 部分) + Step 5/6 (本地)。
+  **174 tests pass (新 11), ruff 0, mypy 0。** 时序事实层闭环。

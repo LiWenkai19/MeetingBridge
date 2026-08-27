@@ -161,7 +161,7 @@ def make_contradiction_id(
     """blake3(type + NUL + a + NUL + b + NUL + detected_meeting_id)[:16]。
 
     幂等：同一对实体在同一会议里被检测出的矛盾，重跑检测器得到相同 id，
-    repo 层 INSERT OR IGNORE 去重（对齐 meeting_id 的「同一内容=同一 id」哲学）。
+    repo 层 ON CONFLICT(id) DO NOTHING 去重（对齐 meeting_id 的「同一内容=同一 id」哲学）。
     """
     _validate_meeting_id(detected_meeting_id)
     canonical = f"{type_}\x00{entity_id_a or ''}\x00{entity_id_b or ''}\x00{detected_meeting_id}"
@@ -172,7 +172,7 @@ def make_fact_id(entity: str, attribute: str, value: str, source_meeting_id: str
     """blake3(entity + NUL + attribute + NUL + value + NUL + source_meeting_id)[:16]。
 
     幂等：同一会议抽取出的同一事实 (同 entity+attribute+value) 重跑得到相同 id，
-    repo 层 INSERT OR IGNORE 去重（对齐 make_contradiction_id 的「内容哈希」哲学）。
+    repo 层 ON CONFLICT(id) DO NOTHING 去重（对齐 make_contradiction_id 的「内容哈希」哲学）。
     注意：value 是自由文本，跨轮措辞变化（「100万」vs「100万元」）会产生不同 id，
     这是 MVP 已知局限（归一化是后续工作），见 ADR-013 D6。
     """

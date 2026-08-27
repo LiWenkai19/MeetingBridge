@@ -1578,10 +1578,12 @@ def list_decisions_by_project(
 
 
 def insert_fact(conn: sqlite3.Connection, fact: Fact) -> bool:
-    """INSERT OR IGNORE 一条事实。返回 True=新插入, False=已存在 (幂等去重)。
+    """幂等插入一条事实。返回 True=新插入, False=id 已存在 (幂等去重)。
 
-    幂等: fact.id 由 blake3 确定性生成 (make_fact_id), 同会议重跑同内容得到同 id,
-    `INSERT OR IGNORE` 命中主键时静默跳过 (对齐 ADR-013 D6 的幂等契约)。
+    - 幂等: fact.id 由 blake3 确定性生成 (make_fact_id), 同会议重跑同内容得到同 id,
+      `ON CONFLICT(id) DO NOTHING` 只针对 id 主键去重。
+      **不用 INSERT OR IGNORE**: 那会连 FK/CHECK/NOT NULL 违反也静默吞掉, 掩盖
+      source_meeting_id 指向不存在行的数据 bug (对齐 insert_contradiction 的同一修复)。
 
     显式事务 + commit (独立写入口, 不 commit 会遗留未提交事务阻塞下一个 BEGIN,
     见 insert_contradiction 的同样注释)。
@@ -1590,11 +1592,12 @@ def insert_fact(conn: sqlite3.Connection, fact: Fact) -> bool:
     try:
         conn.execute("BEGIN")
         cur = conn.execute(
-            "INSERT OR IGNORE INTO facts "
+            "INSERT INTO facts "
             "(id, entity, attribute, value, valid_from, valid_to, "
             " source_meeting_id, quote, confidence) "
             "VALUES (:id, :entity, :attribute, :value, :valid_from, :valid_to, "
-            " :source_meeting_id, :quote, :confidence)",
+            " :source_meeting_id, :quote, :confidence) "
+            "ON CONFLICT(id) DO NOTHING",
             row,
         )
         conn.commit()
